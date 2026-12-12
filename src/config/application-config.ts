@@ -10,6 +10,19 @@ export interface KafkaExecutionConfig {
   outboxBatchSize: number;
 }
 
+export interface RateLimitRuleConfig {
+  maxRequests: number;
+  windowSeconds: number;
+}
+
+export interface RateLimitConfig {
+  enabled: boolean;
+  maxTrackedKeys: number;
+  accountCreate: RateLimitRuleConfig;
+  authLogin: RateLimitRuleConfig;
+  submissionCreate: RateLimitRuleConfig;
+}
+
 export interface ApplicationConfig {
   environment: NodeEnvironment;
   port: number;
@@ -28,8 +41,21 @@ export interface ApplicationConfig {
     secure: boolean;
   };
   kafka: KafkaExecutionConfig;
+  rateLimit?: RateLimitConfig;
 }
+
+export const DEFAULT_RATE_LIMIT_CONFIG: RateLimitConfig = {
+  enabled: true,
+  maxTrackedKeys: 10_000,
+  accountCreate: { maxRequests: 10, windowSeconds: 60 },
+  authLogin: { maxRequests: 10, windowSeconds: 60 },
+  submissionCreate: { maxRequests: 30, windowSeconds: 60 },
+};
 
 export function getApplicationConfig(config: ConfigService): ApplicationConfig {
   return config.getOrThrow<ApplicationConfig>('application');
+}
+
+export function getRateLimitConfig(config: ConfigService): RateLimitConfig {
+  return getApplicationConfig(config).rateLimit ?? DEFAULT_RATE_LIMIT_CONFIG;
 }

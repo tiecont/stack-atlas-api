@@ -4,6 +4,7 @@ import {
   Get,
   Header,
   HttpStatus,
+  Optional,
   Param,
   ParseUUIDPipe,
   Post,
@@ -24,13 +25,17 @@ import {
 } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { OriginGuard } from '../../../../common/http/security/origin.guard';
+import { RateLimit } from '../../../../common/http/security/rate-limit.decorator';
+import { RateLimitGuard } from '../../../../common/http/security/rate-limit.guard';
 import type { RequestWithContext } from '../../../../common/http/request-context.middleware';
+import { MetricsService } from '../../../../common/observability/metrics.service';
 import { ProblemDetailsDto } from '../../../../common/openapi/problem-details.dto';
 import { problemDetailsResponse } from '../../../../common/openapi/problem-response';
 import {
   SessionAuthGuard,
   type AuthenticatedRequest,
 } from '../../../identity/authentication/guards/session-auth.guard';
+import { ExecutionContractValidationError } from '../../contracts/execution-contract-v1';
 import {
   CreateSubmissionDto,
   ListSubmissionsQueryDto,
@@ -42,6 +47,7 @@ import { withSubmissionsProblems } from '../helpers/submissions-http-problems';
 import { SubmissionsService } from '../services/submissions.service';
 import {
   InvalidIdempotencyKeyError,
+  SubmissionIdempotencyConflictError,
   type SubmissionRecord,
   type SubmissionSummaryRecord,
 } from '../types/submissions.types';
@@ -56,10 +62,14 @@ import {
 )
 @Controller('submissions')
 export class SubmissionsController {
-  constructor(private readonly submissions: SubmissionsService) {}
+  constructor(
+    private readonly submissions: SubmissionsService,
+    @Optional() private readonly metrics?: MetricsService,
+  ) {}
 
   @Post()
-  @UseGuards(SessionAuthGuard, OriginGuard)
+  @UseGuards(SessionAuthGuard, OriginGuard, RateLimitGuard)
+  @RateLimit('submission_create')
   @Header('Cache-Control', 'no-store')
   @ApiOperation({
     summary: 'Create a learner submission and stage an execution outbox event',
@@ -92,16 +102,30 @@ export class SubmissionsController {
       'Idempotency key reused with a different submission payload',
     ),
   )
+  @ApiResponse(
+    problemDetailsResponse(429, 'Too many submission creation requests'),
+  )
   create(
     @Body() input: CreateSubmissionDto,
     @Req() request: Request & AuthenticatedRequest & RequestWithContext,
     @Res({ passthrough: true }) response: Response,
   ): Promise<SubmissionResponseDto> {
-    return withSubmissionsProblems(this.createFromRequest(input, request)).then(
-      (result) => {
-        response.status(result.created ? HttpStatus.CREATED : HttpStatus.OK);
-        return toSubmissionResponse(result.submission);
-      },
+    return withSubmissionsProblems(
+      this.createFromRequest(input, request).then(
+        (result) => {
+          this.metrics?.recordSubmissionOutcome(
+            result.created ? 'created' : 'replayed',
+          );
+          response.status(result.created ? HttpStatus.CREATED : HttpStatus.OK);
+          return toSubmissionResponse(result.submission);
+        },
+        (error: unknown) => {
+          this.metrics?.recordSubmissionOutcome(
+            classifySubmissionFailure(error),
+          );
+          throw error;
+        },
+      ),
     );
   }
 
@@ -173,6 +197,21 @@ function singleHeaderValue(
   value: string | string[] | undefined,
 ): string | undefined {
   return typeof value === 'string' ? value : undefined;
+}
+
+function classifySubmissionFailure(
+  error: unknown,
+): 'conflict' | 'invalid' | 'error' {
+  if (error instanceof SubmissionIdempotencyConflictError) {
+    return 'conflict';
+  }
+  if (
+    error instanceof InvalidIdempotencyKeyError ||
+    error instanceof ExecutionContractValidationError
+  ) {
+    return 'invalid';
+  }
+  return 'error';
 }
 
 function toSubmissionSummaryResponse(

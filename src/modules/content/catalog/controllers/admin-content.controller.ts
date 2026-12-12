@@ -5,6 +5,7 @@ import {
   Header,
   HttpCode,
   HttpStatus,
+  Optional,
   Param,
   ParseUUIDPipe,
   Post,
@@ -22,6 +23,9 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import type { Request } from 'express';
+import { StructuredProblemException } from '../../../../common/errors/problem-details';
+import { MetricsService } from '../../../../common/observability/metrics.service';
+import { StructuredLoggerService } from '../../../../common/observability/structured-logger.service';
 import { ProblemDetailsDto } from '../../../../common/openapi/problem-details.dto';
 import { problemDetailsResponse } from '../../../../common/openapi/problem-response';
 import { OriginGuard } from '../../../../common/http/security/origin.guard';
@@ -68,7 +72,11 @@ import { withContentProblems } from '../helpers/content-http-problems';
 )
 @Controller('admin/content')
 export class AdminContentController {
-  constructor(private readonly catalog: ContentCatalogService) {}
+  constructor(
+    private readonly catalog: ContentCatalogService,
+    @Optional() private readonly metrics?: MetricsService,
+    @Optional() private readonly logger?: StructuredLoggerService,
+  ) {}
 
   @Get()
   @UseGuards(SessionAuthGuard, PermissionGuard)
@@ -114,13 +122,23 @@ export class AdminContentController {
     @Body() input: CreateContentDto,
     @Req() request: Request & AuthenticatedRequest,
   ): Promise<ContentRevisionResponseDto> {
-    return withContentProblems(
-      this.catalog.createArticle(
-        input.contentKey,
-        input.slug,
-        input.document,
-        request.principal,
-      ),
+    return this.auditMutation(
+      'content.create',
+      request,
+      (created) => ({
+        contentKey: input.contentKey,
+        slug: input.slug,
+        ...(created
+          ? { contentId: created.contentId, revisionId: created.revisionId }
+          : {}),
+      }),
+      () =>
+        this.catalog.createArticle(
+          input.contentKey,
+          input.slug,
+          input.document,
+          request.principal,
+        ),
     ).then(toContentRevisionResponse);
   }
 
@@ -167,13 +185,21 @@ export class AdminContentController {
     @Body() input: ChangeContentRouteDto,
     @Req() request: Request & AuthenticatedRequest,
   ): Promise<ContentItemResponseDto> {
-    return withContentProblems(
-      this.catalog.changeArticleRoute(
+    return this.auditMutation(
+      'content.change_route',
+      request,
+      (updated) => ({
         contentId,
-        input.baseSlug,
-        input.slug,
-        request.principal,
-      ),
+        baseSlug: input.baseSlug,
+        slug: updated?.slug ?? input.slug,
+      }),
+      () =>
+        this.catalog.changeArticleRoute(
+          contentId,
+          input.baseSlug,
+          input.slug,
+          request.principal,
+        ),
     ).then(toContentItemResponse);
   }
 
@@ -193,8 +219,14 @@ export class AdminContentController {
     @Param('id', new ParseUUIDPipe()) contentId: string,
     @Req() request: Request & AuthenticatedRequest,
   ): Promise<ContentItemResponseDto> {
-    return withContentProblems(
-      this.catalog.submitForReview(contentId, request.principal),
+    return this.auditMutation(
+      'content.submit_for_review',
+      request,
+      (updated) => ({
+        contentId,
+        ...(updated ? { status: updated.status } : {}),
+      }),
+      () => this.catalog.submitForReview(contentId, request.principal),
     ).then(toContentItemResponse);
   }
 
@@ -261,13 +293,21 @@ export class AdminContentController {
     @Body() input: CreateContentRevisionDto,
     @Req() request: Request & AuthenticatedRequest,
   ): Promise<ContentRevisionResponseDto> {
-    return withContentProblems(
-      this.catalog.appendRevision(
+    return this.auditMutation(
+      'content.append_revision',
+      request,
+      (revision) => ({
         contentId,
-        input.baseRevisionId,
-        input.document,
-        request.principal,
-      ),
+        baseRevisionId: input.baseRevisionId,
+        ...(revision ? { revisionId: revision.revisionId } : {}),
+      }),
+      () =>
+        this.catalog.appendRevision(
+          contentId,
+          input.baseRevisionId,
+          input.document,
+          request.principal,
+        ),
     ).then(toContentRevisionResponse);
   }
 
@@ -295,12 +335,20 @@ export class AdminContentController {
     @Body() input: PublishContentRevisionDto,
     @Req() request: Request & AuthenticatedRequest,
   ): Promise<PublishedContentResponseDto> {
-    return withContentProblems(
-      this.catalog.publishRevision(
+    return this.auditMutation(
+      'content.publish',
+      request,
+      (published) => ({
         contentId,
-        input.revisionId,
-        request.principal,
-      ),
+        revisionId: input.revisionId,
+        ...(published ? { slug: published.slug } : {}),
+      }),
+      () =>
+        this.catalog.publishRevision(
+          contentId,
+          input.revisionId,
+          request.principal,
+        ),
     ).then(toPublishedContentResponse);
   }
 
@@ -320,9 +368,56 @@ export class AdminContentController {
     @Param('id', new ParseUUIDPipe()) contentId: string,
     @Req() request: Request & AuthenticatedRequest,
   ): Promise<ContentItemResponseDto> {
-    return withContentProblems(
-      this.catalog.archiveContent(contentId, request.principal),
+    return this.auditMutation(
+      'content.archive',
+      request,
+      (archived) => ({
+        contentId,
+        ...(archived ? { status: archived.status } : {}),
+      }),
+      () => this.catalog.archiveContent(contentId, request.principal),
     ).then(toContentItemResponse);
+  }
+
+  private async auditMutation<T>(
+    action: string,
+    request: Request & AuthenticatedRequest,
+    buildTarget: (result?: T) => Record<string, unknown>,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      const result = await withContentProblems(operation());
+      this.metrics?.recordAdminMutation(action, 'succeeded');
+      this.logger?.logAudit(
+        {
+          action,
+          outcome: 'succeeded',
+          actorAccountId: request.principal.accountId,
+          actorSessionId: request.principal.sessionId,
+          target: buildTarget(result),
+        },
+        AdminContentController.name,
+      );
+      return result;
+    } catch (error) {
+      this.metrics?.recordAdminMutation(action, 'failed');
+      const errorCode =
+        error instanceof StructuredProblemException
+          ? error.code
+          : 'internal_error';
+      this.logger?.logAudit(
+        {
+          action,
+          outcome: 'failed',
+          actorAccountId: request.principal.accountId,
+          actorSessionId: request.principal.sessionId,
+          target: buildTarget(undefined),
+          errorCode,
+        },
+        AdminContentController.name,
+      );
+      throw error;
+    }
   }
 }
 
