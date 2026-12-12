@@ -89,6 +89,11 @@ describe('PostgreSQL migrations', () => {
             'content/catalog/migrations/1791131085082-AddContentRouteRedirects.ts',
           migration_kind: 'schema',
         },
+        {
+          migration_name:
+            'execution/submissions/migrations/1797084975723-AddExecutionSubmissionsAndOutbox.ts',
+          migration_kind: 'schema',
+        },
       ]),
     );
     const publicationActor = await pool!.query<{
@@ -121,13 +126,101 @@ describe('PostgreSQL migrations', () => {
            'content_publications', 'platform_roles',
            'platform_role_permissions', 'user_platform_roles',
            'content_catalog_snapshots', 'content_catalog_active_snapshot',
-           'content_route_redirects'
+           'content_route_redirects',
+           'submissions', 'execution_jobs', 'outbox_events',
+           'processed_execution_events'
          )`,
     );
-    expect(ownedTables.rows[0]?.count).toBe(11);
+    expect(ownedTables.rows[0]?.count).toBe(15);
+  });
+
+  it('creates execution submissions, job, outbox, and dedupe tables with partial indexes and constraints', async () => {
+    const indexes = await pool!.query<{ indexname: string }>(
+      `SELECT indexname
+       FROM pg_indexes
+       WHERE schemaname = 'stack_atlas'
+         AND indexname IN (
+           'submissions_account_idempotency_key_uidx',
+           'submissions_account_created_id_desc_idx',
+           'outbox_events_unpublished_idx'
+         )`,
+    );
+    expect(indexes.rowCount).toBe(3);
+
+    const accountId = randomUUID();
+    await pool!.query(
+      `INSERT INTO stack_atlas.users (id, email, password_hash)
+       VALUES ($1, $2, 'migration-test-hash')`,
+      [accountId, `exec-mig-${accountId}@example.test`],
+    );
+
+    await expect(
+      pool!.query(
+        `INSERT INTO stack_atlas.submissions (
+           id, account_id, exercise_id, exercise_version, runtime,
+           source_files_json, grader_spec_json, limits_json, status
+         )
+         VALUES ($1, $2, 'go-two-sum', '1.0.0', 'python', '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, 'QUEUED')`,
+        [randomUUID(), accountId],
+      ),
+    ).rejects.toMatchObject({ code: '23514' });
+
+    await expect(
+      pool!.query(
+        `INSERT INTO stack_atlas.submissions (
+           id, account_id, exercise_id, exercise_version, runtime,
+           source_files_json, grader_spec_json, limits_json, status
+         )
+         VALUES ($1, $2, 'go-two-sum', '1.0.0', 'go', '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, 'UNKNOWN')`,
+        [randomUUID(), accountId],
+      ),
+    ).rejects.toMatchObject({ code: '23514' });
+
+    const firstNullId = randomUUID();
+    const secondNullId = randomUUID();
+    await pool!.query(
+      `INSERT INTO stack_atlas.submissions (
+         id, account_id, idempotency_key, exercise_id, exercise_version, runtime,
+         source_files_json, grader_spec_json, limits_json, status
+       )
+       VALUES
+         ($1, $3, NULL, 'go-two-sum', '1.0.0', 'go', '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, 'QUEUED'),
+         ($2, $3, NULL, 'go-two-sum', '1.0.0', 'go', '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, 'QUEUED')`,
+      [firstNullId, secondNullId, accountId],
+    );
+
+    const idemKey = `mig-idem-${randomUUID()}`;
+    const firstIdemId = randomUUID();
+    await pool!.query(
+      `INSERT INTO stack_atlas.submissions (
+         id, account_id, idempotency_key, exercise_id, exercise_version, runtime,
+         source_files_json, grader_spec_json, limits_json, status
+       )
+       VALUES ($1, $2, $3, 'go-two-sum', '1.0.0', 'go', '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, 'QUEUED')`,
+      [firstIdemId, accountId, idemKey],
+    );
+    await expect(
+      pool!.query(
+        `INSERT INTO stack_atlas.submissions (
+           id, account_id, idempotency_key, exercise_id, exercise_version, runtime,
+           source_files_json, grader_spec_json, limits_json, status
+         )
+         VALUES ($1, $2, $3, 'go-two-sum', '1.0.0', 'go', '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, 'QUEUED')`,
+        [randomUUID(), accountId, idemKey],
+      ),
+    ).rejects.toMatchObject({ code: '23505' });
+
+    await pool!.query(
+      'DELETE FROM stack_atlas.submissions WHERE account_id = $1',
+      [accountId],
+    );
+    await pool!.query('DELETE FROM stack_atlas.users WHERE id = $1', [
+      accountId,
+    ]);
   });
 
   it('enforces canonical immutable route history and protects populated rollback', async () => {
+    await runMigrations('down');
     const contentId = randomUUID();
     const slug = `articles/architecture/route-history-${randomUUID()}`;
     await pool!.query(
@@ -251,6 +344,7 @@ describe('PostgreSQL migrations', () => {
     await runMigrations('down');
     await runMigrations('down');
     await runMigrations('down');
+    await runMigrations('down');
     const accountId = randomUUID();
     const contentId = randomUUID();
     const revisionId = randomUUID();
@@ -309,6 +403,7 @@ describe('PostgreSQL migrations', () => {
     await runMigrations('down');
     await runMigrations('down');
     await runMigrations('down');
+    await runMigrations('down');
     await expect(runMigrations('down')).rejects.toThrow(
       'Refusing to roll back content lifecycle metadata while content items exist',
     );
@@ -353,6 +448,7 @@ describe('PostgreSQL migrations', () => {
     await runMigrations('down');
     await runMigrations('down');
     await runMigrations('down');
+    await runMigrations('down');
     await expect(runMigrations('down')).rejects.toThrow(
       'Refusing to remove recorded publication actor attribution',
     );
@@ -371,6 +467,7 @@ describe('PostgreSQL migrations', () => {
   });
 
   it('normalizes upgrade rows and refuses normalization collisions without data loss', async () => {
+    await runMigrations('down');
     await runMigrations('down');
     await runMigrations('down');
     await runMigrations('down');
@@ -544,6 +641,7 @@ describe('PostgreSQL migrations', () => {
     await pool!.query(
       'CREATE TABLE stack_atlas.migration_safety_probe (id integer)',
     );
+    await runMigrations('down');
     await runMigrations('down');
     await runMigrations('down');
     await runMigrations('down');

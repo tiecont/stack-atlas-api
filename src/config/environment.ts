@@ -65,6 +65,43 @@ function parseOrigins(value: unknown, environment: NodeEnvironment): string[] {
   return [...new Set(origins)];
 }
 
+function parseKafkaBrokers(value: unknown): string[] {
+  if (value === undefined) return [];
+  const raw = String(value).trim();
+  if (raw.length === 0) return [];
+  const brokers = raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  for (const broker of brokers) {
+    if (broker.length > 255 || /[\u0000-\u0020\u007f]/.test(broker)) {
+      throw new Error(
+        'KAFKA_BROKERS must be a comma-separated list of host:port broker addresses.',
+      );
+    }
+  }
+  return [...new Set(brokers)];
+}
+
+function parseBoundedSetting(
+  value: unknown,
+  name: string,
+  defaultValue: string,
+  maxLength: number,
+): string {
+  const raw = value === undefined ? defaultValue : String(value).trim();
+  if (
+    raw.length === 0 ||
+    raw.length > maxLength ||
+    /[\u0000-\u0020\u007f]/.test(raw)
+  ) {
+    throw new Error(
+      `${name} must be a non-empty string of at most ${maxLength} characters without whitespace.`,
+    );
+  }
+  return raw;
+}
+
 export function validateEnvironment(
   values: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -113,6 +150,34 @@ export function validateEnvironment(
     throw new Error('SESSION_COOKIE_NAME must be a valid cookie name.');
   }
 
+  const kafkaBrokers = parseKafkaBrokers(values['KAFKA_BROKERS']);
+  const kafkaClientId = parseBoundedSetting(
+    values['KAFKA_CLIENT_ID'],
+    'KAFKA_CLIENT_ID',
+    'stack-atlas-api',
+    128,
+  );
+  const kafkaConsumerGroupId = parseBoundedSetting(
+    values['KAFKA_CONSUMER_GROUP_ID'],
+    'KAFKA_CONSUMER_GROUP_ID',
+    'stack-atlas-api-execution-results',
+    128,
+  );
+  const kafkaOutboxPollIntervalMs = parseInteger(
+    values['KAFKA_OUTBOX_POLL_INTERVAL_MS'],
+    'KAFKA_OUTBOX_POLL_INTERVAL_MS',
+    1_000,
+    100,
+    60_000,
+  );
+  const kafkaOutboxBatchSize = parseInteger(
+    values['KAFKA_OUTBOX_BATCH_SIZE'],
+    'KAFKA_OUTBOX_BATCH_SIZE',
+    20,
+    1,
+    100,
+  );
+
   const application: ApplicationConfig = {
     environment: nodeEnvironment,
     port,
@@ -129,6 +194,13 @@ export function validateEnvironment(
       cookiePath: `/${API_PREFIX}`,
       ttlSeconds,
       secure: nodeEnvironment === 'production',
+    },
+    kafka: {
+      brokers: kafkaBrokers,
+      clientId: kafkaClientId,
+      consumerGroupId: kafkaConsumerGroupId,
+      outboxPollIntervalMs: kafkaOutboxPollIntervalMs,
+      outboxBatchSize: kafkaOutboxBatchSize,
     },
   };
 
