@@ -83,6 +83,18 @@ function parseKafkaBrokers(value: unknown): string[] {
   return [...new Set(brokers)];
 }
 
+function parseBoolean(
+  value: unknown,
+  name: string,
+  defaultValue: boolean,
+): boolean {
+  if (value === undefined) return defaultValue;
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === 'true') return true;
+  if (normalized === 'false') return false;
+  throw new Error(`${name} must be true or false.`);
+}
+
 function parseBoundedSetting(
   value: unknown,
   name: string,
@@ -178,6 +190,63 @@ export function validateEnvironment(
     100,
   );
 
+  const defaultRateLimitMax = nodeEnvironment === 'test' ? 200 : 10;
+  const defaultSubmissionRateLimitMax = nodeEnvironment === 'test' ? 200 : 30;
+  const rateLimitEnabled = parseBoolean(
+    values['RATE_LIMIT_ENABLED'],
+    'RATE_LIMIT_ENABLED',
+    true,
+  );
+  const rateLimitMaxTrackedKeys = parseInteger(
+    values['RATE_LIMIT_MAX_KEYS'],
+    'RATE_LIMIT_MAX_KEYS',
+    10_000,
+    10,
+    1_000_000,
+  );
+  const accountCreateMaxRequests = parseInteger(
+    values['RATE_LIMIT_ACCOUNT_CREATE_MAX'],
+    'RATE_LIMIT_ACCOUNT_CREATE_MAX',
+    defaultRateLimitMax,
+    1,
+    10_000,
+  );
+  const accountCreateWindowSeconds = parseInteger(
+    values['RATE_LIMIT_ACCOUNT_CREATE_WINDOW_SECONDS'],
+    'RATE_LIMIT_ACCOUNT_CREATE_WINDOW_SECONDS',
+    60,
+    1,
+    86_400,
+  );
+  const authLoginMaxRequests = parseInteger(
+    values['RATE_LIMIT_AUTH_LOGIN_MAX'],
+    'RATE_LIMIT_AUTH_LOGIN_MAX',
+    defaultRateLimitMax,
+    1,
+    10_000,
+  );
+  const authLoginWindowSeconds = parseInteger(
+    values['RATE_LIMIT_AUTH_LOGIN_WINDOW_SECONDS'],
+    'RATE_LIMIT_AUTH_LOGIN_WINDOW_SECONDS',
+    60,
+    1,
+    86_400,
+  );
+  const submissionCreateMaxRequests = parseInteger(
+    values['RATE_LIMIT_SUBMISSION_CREATE_MAX'],
+    'RATE_LIMIT_SUBMISSION_CREATE_MAX',
+    defaultSubmissionRateLimitMax,
+    1,
+    10_000,
+  );
+  const submissionCreateWindowSeconds = parseInteger(
+    values['RATE_LIMIT_SUBMISSION_CREATE_WINDOW_SECONDS'],
+    'RATE_LIMIT_SUBMISSION_CREATE_WINDOW_SECONDS',
+    60,
+    1,
+    86_400,
+  );
+
   const application: ApplicationConfig = {
     environment: nodeEnvironment,
     port,
@@ -201,6 +270,22 @@ export function validateEnvironment(
       consumerGroupId: kafkaConsumerGroupId,
       outboxPollIntervalMs: kafkaOutboxPollIntervalMs,
       outboxBatchSize: kafkaOutboxBatchSize,
+    },
+    rateLimit: {
+      enabled: rateLimitEnabled,
+      maxTrackedKeys: rateLimitMaxTrackedKeys,
+      accountCreate: {
+        maxRequests: accountCreateMaxRequests,
+        windowSeconds: accountCreateWindowSeconds,
+      },
+      authLogin: {
+        maxRequests: authLoginMaxRequests,
+        windowSeconds: authLoginWindowSeconds,
+      },
+      submissionCreate: {
+        maxRequests: submissionCreateMaxRequests,
+        windowSeconds: submissionCreateWindowSeconds,
+      },
     },
   };
 

@@ -4,9 +4,11 @@ import {
   Header,
   HttpCode,
   HttpStatus,
+  Optional,
   Post,
   Req,
   Res,
+  UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -19,9 +21,17 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
+import {
+  markAuthFailureRecorded,
+  setRequestContextAccountId,
+} from '../../../../common/http/request-context';
+import { OriginGuard } from '../../../../common/http/security/origin.guard';
+import { RateLimit } from '../../../../common/http/security/rate-limit.decorator';
+import { RateLimitGuard } from '../../../../common/http/security/rate-limit.guard';
+import { MetricsService } from '../../../../common/observability/metrics.service';
+import { StructuredLoggerService } from '../../../../common/observability/structured-logger.service';
 import { ProblemDetailsDto } from '../../../../common/openapi/problem-details.dto';
 import { problemDetailsResponse } from '../../../../common/openapi/problem-response';
-import { OriginGuard } from '../../../../common/http/security/origin.guard';
 import { AccountResponseDto } from '../../account/dto/account.dto';
 import { AuthenticationService } from '../services/authentication.service';
 import { LoginDto } from '../dto/authentication.dto';
@@ -34,10 +44,15 @@ import {
 @ApiExtraModels(ProblemDetailsDto)
 @Controller('auth')
 export class AuthenticationController {
-  constructor(private readonly authentication: AuthenticationService) {}
+  constructor(
+    private readonly authentication: AuthenticationService,
+    @Optional() private readonly metrics?: MetricsService,
+    @Optional() private readonly logger?: StructuredLoggerService,
+  ) {}
 
   @Post('login')
-  @UseGuards(OriginGuard)
+  @UseGuards(OriginGuard, RateLimitGuard)
+  @RateLimit('auth_login')
   @HttpCode(HttpStatus.OK)
   @Header('Cache-Control', 'no-store')
   @ApiOperation({ summary: 'Create a session with an account and password' })
@@ -45,11 +60,34 @@ export class AuthenticationController {
   @ApiResponse(problemDetailsResponse(400, 'Invalid login data'))
   @ApiResponse(problemDetailsResponse(401, 'Email or password is incorrect'))
   @ApiResponse(problemDetailsResponse(403, 'Origin is not allowed'))
-  login(
+  @ApiResponse(problemDetailsResponse(429, 'Too many login attempts'))
+  async login(
     @Body() input: LoginDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<AccountResponseDto> {
-    return this.authentication.login(input, response);
+    try {
+      const account = await this.authentication.login(input, response);
+      setRequestContextAccountId(account.id);
+      this.logger?.logEvent(
+        'info',
+        'auth_login_succeeded',
+        { accountId: account.id },
+        AuthenticationController.name,
+      );
+      return account;
+    } catch (error) {
+      if (error instanceof UnauthorizedException) {
+        this.metrics?.recordAuthFailure('invalid_credentials');
+        markAuthFailureRecorded();
+        this.logger?.logEvent(
+          'warn',
+          'auth_login_failed',
+          { reason: 'invalid_credentials' },
+          AuthenticationController.name,
+        );
+      }
+      throw error;
+    }
   }
 
   @Post('logout')
@@ -70,5 +108,14 @@ export class AuthenticationController {
       request.principal.accountId,
     );
     this.authentication.clearCookie(response);
+    this.logger?.logEvent(
+      'info',
+      'auth_logout_succeeded',
+      {
+        accountId: request.principal.accountId,
+        sessionId: request.principal.sessionId,
+      },
+      AuthenticationController.name,
+    );
   }
 }
