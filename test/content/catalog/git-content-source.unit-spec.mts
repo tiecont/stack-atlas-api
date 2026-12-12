@@ -1,19 +1,55 @@
 import { execFileSync } from 'node:child_process';
-import {
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseGitContentSnapshot } from '../../../src/modules/content/catalog/helpers/git-content-source.js';
 import { isCanonicalArticleSlug } from '../../../src/modules/content/catalog/types/content-slug.js';
 
 const temporaryRoots: string[] = [];
+const GIT_HOOK_ENV_VARS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_PREFIX',
+] as const;
+
+let savedGitHookEnv: Partial<
+  Record<(typeof GIT_HOOK_ENV_VARS)[number], string>
+> = {};
+
+function createSanitizedGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of GIT_HOOK_ENV_VARS) {
+    delete env[key];
+  }
+  return env;
+}
+
+beforeEach(() => {
+  savedGitHookEnv = {};
+  for (const key of GIT_HOOK_ENV_VARS) {
+    if (process.env[key] !== undefined) {
+      savedGitHookEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+  }
+});
 
 afterEach(() => {
+  for (const key of GIT_HOOK_ENV_VARS) {
+    const saved = savedGitHookEnv[key];
+    if (saved !== undefined) {
+      process.env[key] = saved;
+    } else {
+      delete process.env[key];
+    }
+  }
+  savedGitHookEnv = {};
+
   for (const root of temporaryRoots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -51,7 +87,9 @@ describe('Git content source parser', () => {
           category: 'architecture',
           articleIds: ['source-article'],
           legacyIndexUrls: ['/season-01-fundamentals/index.html'],
-          sourceMetadata: { legacy_index_urls: ['/season-01-fundamentals/index.html'] },
+          sourceMetadata: {
+            legacy_index_urls: ['/season-01-fundamentals/index.html'],
+          },
         },
       ],
     });
@@ -105,8 +143,14 @@ describe('Git content source parser', () => {
     expect(blocks.find((block) => block.type === 'code')).toMatchObject({
       props: { language: 'ts', code: 'const ready = true;' },
     });
-    expect(blocks.find((block) => block.type === 'related_content')).toMatchObject({
-      props: { items: [{ title: 'Target article', href: '/articles/architecture/target/' }] },
+    expect(
+      blocks.find((block) => block.type === 'related_content'),
+    ).toMatchObject({
+      props: {
+        items: [
+          { title: 'Target article', href: '/articles/architecture/target/' },
+        ],
+      },
     });
     expect(source?.warnings.map((warning) => warning.code)).toContain(
       'svg_diagram_preserved_as_code',
@@ -142,14 +186,18 @@ describe('Git content source parser', () => {
   });
 
   it('reports an unsafe link and refuses to produce an importable document', async () => {
-    const root = createSourceCheckout('<p><a href="javascript:alert(1)">unsafe</a></p>');
+    const root = createSourceCheckout(
+      '<p><a href="javascript:alert(1)">unsafe</a></p>',
+    );
     const snapshot = await parseGitContentSnapshot(root);
     const source = snapshot.articles.find(
       (article) => article.sourceId === 'source-article',
     );
 
     expect(source?.document).toBeNull();
-    expect(source?.errors.map((error) => error.code)).toContain('unsafe_link_url');
+    expect(source?.errors.map((error) => error.code)).toContain(
+      'unsafe_link_url',
+    );
   });
 
   it('rejects a Git article URL that cannot resolve to a canonical article route', async () => {
@@ -203,7 +251,9 @@ describe('Git content source parser', () => {
   });
 
   it('retains dangling article references for the relationship gap report', async () => {
-    const root = createSourceCheckout(undefined, 'published', ['missing-article']);
+    const root = createSourceCheckout(undefined, 'published', [
+      'missing-article',
+    ]);
     const snapshot = await parseGitContentSnapshot(root);
 
     expect(snapshot.sourceErrors).toEqual([]);
@@ -273,19 +323,20 @@ function createSourceCheckout(
     path.join(root, 'content/domains/architecture.yaml'),
     'id: architecture\ntitle: Architecture\ndescription: System boundaries.\nstatus: published\n',
   );
-  execFileSync('git', ['-C', root, 'init', '-q', '-b', 'main']);
-  execFileSync('git', [
-    '-C',
-    root,
+  const gitEnv = createSanitizedGitEnv();
+  const runGit = (args: string[]): void => {
+    execFileSync('git', ['-C', root, ...args], { env: gitEnv });
+  };
+
+  runGit(['init', '-q', '-b', 'main']);
+  runGit([
     'remote',
     'add',
     'origin',
     'https://github.com/tiecont/stack-atlas.git',
   ]);
-  execFileSync('git', ['-C', root, 'add', '.']);
-  execFileSync('git', [
-    '-C',
-    root,
+  runGit(['add', '.']);
+  runGit([
     '-c',
     'user.name=Stack Atlas Test',
     '-c',
@@ -325,7 +376,7 @@ function writeArticle(
       'prerequisites: []',
       `related: ${JSON.stringify(related)}`,
       `status: ${status}`,
-      `url: ${articleUrl ?? ('/articles/architecture/' + folder + '/')}`,
+      `url: ${articleUrl ?? '/articles/architecture/' + folder + '/'}`,
       `legacy_urls: [/season-01-fundamentals/${folder}.html]`,
     ].join('\n'),
   );
