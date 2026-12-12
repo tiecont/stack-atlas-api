@@ -57,6 +57,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify repository hygiene
+        run: bash scripts/verify-repo-hygiene.sh
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
       - name: Create isolated PostgreSQL test databases
         run: npm run test:db:create
 
