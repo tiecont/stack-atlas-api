@@ -57,8 +57,14 @@ If reusing a volume created before that script existed, create the test database
 once with `CREATE DATABASE stack_atlas_test OWNER stack_atlas`.
 
 `SESSION_TTL_SECONDS` accepts values from 1 second through 30 days. The cookie
-is HttpOnly, SameSite=Lax, scoped to `/api/v1`, and has a matching Max-Age. Do
-not put secrets in environment examples or commit a local `.env` file.
+is HttpOnly, SameSite=Lax, scoped to `/api/v1`, and has a matching Max-Age.
+Optional `KAFKA_*` variables configure the outbox relay and execution result
+consumer (Kafka stays inactive when `KAFKA_BROKERS` is unset or empty), and
+optional `RATE_LIMIT_*` variables tune `RateLimitGuard` thresholds and LRU key
+bounds. See `.env.example` and
+[`docs/operations/operations.md`](docs/operations/operations.md) for the full
+configuration reference. Do not put secrets in environment examples or commit a
+local `.env` file.
 
 ## Identity and HTTP contract
 
@@ -89,9 +95,20 @@ The current cookie policy assumes same-site Web/API deployment. A cross-site
 deployment needs an explicit CSRF design and cookie policy update before use.
 Only supplied Origin headers are checked against the exact configured allowlist;
 browser clients are expected to use the same-site deployment described above.
-Email verification and password recovery are not implemented. Login has no
-shared rate limiter; add edge or durable shared rate limiting before public
-credential traffic. MFA and session-management UI are later identity work.
+Email verification and password recovery are not implemented. `RateLimitGuard`
+(`RateLimitService`) enforces bounded-memory, per-process sliding-window rate
+limiting with LRU key eviction (`RATE_LIMIT_MAX_KEYS`, default `10000`) on
+`POST /api/v1/account` (`10` req/`60s` by client IP), `POST /api/v1/auth/login`
+(`10` req/`60s` by client IP), and `POST /api/v1/submissions` (`30` req/`60s`
+by authenticated `accountId`, with client IP fallback; defaults to `200`
+req/`60s` when `NODE_ENV=test`). Exceeded limits return RFC 9457 `429 Too Many
+Requests` (`code: "rate_limit_exceeded"`, `retryable: true`) with `Retry-After`,
+`X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers.
+Because `RateLimitService` is in-memory per API instance, horizontally scaled
+multi-replica deployments should also enforce shared rate limiting at the edge
+proxy (for example `aegis-gate` or Nginx) or via a shared Redis-backed store,
+and configure trusted proxy forwarding so `request.ip` reflects the real client
+IP. MFA and session-management UI are later identity work.
 The Engine is not needed for health or identity and is not a startup dependency.
 
 ## Content platform
@@ -109,6 +126,59 @@ and [`docs/operations/git-content-import.md`](docs/operations/git-content-import
 
 See [`docs/contracts/identity-v1.md`](docs/contracts/identity-v1.md) for the
 stable endpoint and cookie contract.
+
+## Submissions and async execution
+
+Learner code submissions are handled asynchronously via PostgreSQL's
+transactional outbox and Kafka:
+
+- `POST /api/v1/submissions` — create a submission and stage an
+  `execution.requested.v1` outbox event atomically in PostgreSQL (`201 Created`)
+- `GET /api/v1/submissions` — list submissions belonging to the authenticated
+  account (`200 OK`)
+- `GET /api/v1/submissions/:id` — fetch owner-scoped submission status, grader
+  outputs, and test summary (`200 OK`)
+
+`POST /api/v1/submissions` requires an authenticated session, passes through
+`OriginGuard` and `RateLimitGuard`, and accepts an optional `Idempotency-Key`
+header (1–128 characters). Replaying the same key with an identical payload
+returns `200 OK` with the existing submission; reusing it with a different
+payload returns `409 Conflict`.
+
+When `KAFKA_BROKERS` is configured, `ExecutionKafkaService` polls
+`stack_atlas.outbox_events` (`FOR UPDATE SKIP LOCKED`) and publishes
+`execution.requested.v1` keyed by `submission_id`, consumes
+`execution.result.v1` idempotently (deduplicating by `event_id` in
+`stack_atlas.processed_execution_events` with stale-terminal transition guards),
+and routes invalid or poison messages to `execution.dlq.v1`. See
+[`docs/contracts/execution-v1.md`](docs/contracts/execution-v1.md).
+
+## Observability
+
+- **Prometheus metrics (`GET /api/v1/metrics`):** Exposes Prometheus text
+  exposition (`text/plain; version=0.0.4; charset=utf-8`,
+  `Cache-Control: no-store`) covering HTTP request counts and duration
+  histograms, auth failures, rate-limit rejections, submission outcomes,
+  execution outbox backlog and publish failures, result consumer failures, and
+  admin content mutations.
+- **Structured JSON logging:** `StructuredLoggerService` writes single-line JSON
+  logs to `stdout`/`stderr` with `AsyncLocalStorage` propagation of
+  `X-Request-Id`, `X-Correlation-Id`, and W3C `traceparent`, automatic secret
+  redaction (`password`, cookies, tokens, source/test payloads, and DB URL
+  passwords), and `category: "admin_audit"` (`event: "admin_content_mutation"`)
+  audit logs on admin content mutations.
+
+## Cross-repo platform topology
+
+- [`compose.platform.yaml`](compose.platform.yaml) defines the multi-repo
+  local/integration stack combining PostgreSQL 16, Redpanda, `stack-atlas-api`,
+  `stack-atlas-engine`, and `stack-atlas` Web.
+- [`docs/integration/cross-repo-e2e.md`](docs/integration/cross-repo-e2e.md)
+  documents the cross-repo architecture, startup steps, and verified end-to-end
+  integration scenarios.
+- [`docs/operations/operations.md`](docs/operations/operations.md) covers
+  production configuration, liveness/readiness probes, observability metrics,
+  and incident recovery runbooks.
 
 ## Database changes
 
