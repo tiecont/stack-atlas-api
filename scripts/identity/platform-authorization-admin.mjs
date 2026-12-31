@@ -111,11 +111,12 @@ export async function executePlatformAuthorizationCommand(
 
 async function run(arguments_) {
   const command = parsePlatformAuthorizationCommand(arguments_);
-  const [{ AppModule }, { PlatformAuthorizationService }] = await Promise.all([
-    import('../../dist/app.module.js'),
-    import('../../dist/modules/identity/platform-authorization/services/platform-authorization.service.js'),
-  ]);
-  const application = await NestFactory.createApplicationContext(AppModule, {
+  const [{ CliAppModule }, { PlatformAuthorizationService }] =
+    await Promise.all([
+      import('../../dist/cli-app.module.js'),
+      import('../../dist/modules/identity/platform-authorization/services/platform-authorization.service.js'),
+    ]);
+  const application = await NestFactory.createApplicationContext(CliAppModule, {
     logger: false,
   });
   try {

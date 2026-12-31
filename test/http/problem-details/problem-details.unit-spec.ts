@@ -27,4 +27,35 @@ describe('toProblemDetails', () => {
       instance: '/api/v1/items',
     });
   });
+
+  it('returns structured errors array for ValidationPipe BadRequestException arrays', () => {
+    expect(
+      toProblemDetails(
+        new BadRequestException({
+          statusCode: 400,
+          message: [
+            'email must be an email',
+            'password must be longer than or equal to 12 characters',
+          ],
+          error: 'Bad Request',
+        }),
+        '/api/v1/account',
+        'req-400',
+      ),
+    ).toEqual({
+      type: 'about:blank',
+      title: 'Bad Request',
+      status: 400,
+      detail: 'One or more request fields failed validation.',
+      instance: '/api/v1/account',
+      requestId: 'req-400',
+      errors: [
+        { field: 'email', message: 'email must be an email' },
+        {
+          field: 'password',
+          message: 'password must be longer than or equal to 12 characters',
+        },
+      ],
+    });
+  });
 });

@@ -13,20 +13,11 @@
             "type": "paragraph",
             "children": [
               { "type": "text", "text": "Structured " },
-              {
-                "type": "bold",
-                "children": [{ "type": "text", "text": "content" }]
-              },
+              { "type": "bold", "children": [{ "type": "text", "text": "content" }] },
               { "type": "text", "text": " with " },
-              {
-                "type": "italic",
-                "children": [{ "type": "text", "text": "formatting" }]
-              },
+              { "type": "italic", "children": [{ "type": "text", "text": "formatting" }] },
               { "type": "text", "text": ", " },
-              {
-                "type": "inline_code",
-                "children": [{ "type": "text", "text": "safe()" }]
-              },
+              { "type": "inline_code", "children": [{ "type": "text", "text": "safe()" }] },
               { "type": "text", "text": ", and " },
               {
                 "type": "link",
@@ -36,14 +27,8 @@
               { "type": "text", "text": "." }
             ]
           },
-          {
-            "type": "bullet_list",
-            "items": [[{ "type": "text", "text": "First item" }]]
-          },
-          {
-            "type": "ordered_list",
-            "items": [[{ "type": "text", "text": "Second item" }]]
-          }
+          { "type": "bullet_list", "items": [[{ "type": "text", "text": "First item" }]] },
+          { "type": "ordered_list", "items": [[{ "type": "text", "text": "Second item" }]] }
         ]
       }
     },
@@ -63,11 +48,7 @@
       "id": "input-warning",
       "type": "callout",
       "version": 1,
-      "props": {
-        "tone": "warning",
-        "title": "Check",
-        "text": "Validate inputs."
-      }
+      "props": { "tone": "warning", "title": "Check", "text": "Validate inputs." }
     },
     {
       "id": "system-diagram",
@@ -102,6 +83,17 @@
             "description": "System boundaries."
           }
         ]
+      }
+    },
+    {
+      "id": "inline-architecture-svg",
+      "type": "diagram",
+      "version": 1,
+      "props": {
+        "format": "svg",
+        "svg": "<svg viewBox=\"0 0 240 80\"><rect x=\"8\" y=\"12\" width=\"96\" height=\"56\" rx=\"8\" fill=\"#e2e8f0\"/><text x=\"56\" y=\"45\" text-anchor=\"middle\">Control Plane</text></svg>",
+        "alt": "Control plane topology diagram",
+        "caption": "Inline architecture SVG"
       }
     }
   ]

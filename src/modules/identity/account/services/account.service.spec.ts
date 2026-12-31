@@ -2,6 +2,13 @@ import { ConflictException } from '@nestjs/common';
 import type { Pool } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import { DatabaseService } from '../../../../database/database.service';
+import {
+  decryptAtRest,
+  encryptAtRest,
+  generateTotpCode,
+  generateTotpSecret,
+  verifyTotpCode,
+} from '../helpers/totp';
 import { AccountRepository } from '../repositories/account.repository';
 import { AccountService } from './account.service';
 import type { PasswordHasher } from './password-hasher.service';
@@ -64,6 +71,11 @@ describe('AccountService', () => {
         createdAt: accountRow.created_at.toISOString(),
       },
       passwordHash: 'stored-hash',
+      status: 'ACTIVE',
+      failedLoginCount: 0,
+      lockedUntil: null,
+      mfaEnabled: false,
+      mfaSecretEncrypted: null,
     });
     expect(query).toHaveBeenCalledWith(
       expect.stringContaining('WHERE email = $1'),
@@ -95,5 +107,21 @@ describe('AccountService', () => {
         'sensitive database detail',
       );
     }
+  });
+
+  it('generates, encrypts, and verifies RFC 6238 TOTP MFA secrets', () => {
+    const secret = generateTotpSecret();
+    expect(secret).toMatch(/^[A-Z2-7]{32}$/);
+
+    const nowMs = Date.UTC(2026, 11, 31, 10, 0, 0);
+    const code = generateTotpCode(secret, nowMs);
+    expect(code).toMatch(/^\d{6}$/);
+    expect(verifyTotpCode(secret, code, nowMs)).toBe(true);
+    expect(verifyTotpCode(secret, code, nowMs + 30_000)).toBe(true);
+    expect(verifyTotpCode(secret, '000000', nowMs + 600_000)).toBe(false);
+
+    const encrypted = encryptAtRest(secret);
+    expect(encrypted).not.toContain(secret);
+    expect(decryptAtRest(encrypted)).toBe(secret);
   });
 });

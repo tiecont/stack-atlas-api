@@ -145,13 +145,13 @@ async function run(arguments_) {
     snapshot.commitSha,
   );
 
-  const [{ AppModule }, { AccountService }, { GitContentImportService }] =
+  const [{ CliAppModule }, { AccountService }, { GitContentImportService }] =
     await Promise.all([
-      import('../../../dist/app.module.js'),
+      import('../../../dist/cli-app.module.js'),
       import('../../../dist/modules/identity/account/services/account.service.js'),
       import('../../../dist/modules/content/catalog/services/git-content-import.service.js'),
     ]);
-  const application = await NestFactory.createApplicationContext(AppModule, {
+  const application = await NestFactory.createApplicationContext(CliAppModule, {
     logger: false,
   });
   let report;

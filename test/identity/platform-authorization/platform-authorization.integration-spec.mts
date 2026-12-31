@@ -57,11 +57,14 @@ describe('PostgreSQL platform authorization', () => {
       const permissions = await service.resolvePermissions(principal);
       expect(permissions).toEqual([
         PLATFORM_PERMISSION.ADMIN_DASHBOARD,
+        PLATFORM_PERMISSION.CHECKPOINTS_WRITE,
         PLATFORM_PERMISSION.CONTENT_ARCHIVE,
         PLATFORM_PERMISSION.CONTENT_CREATE,
         PLATFORM_PERMISSION.CONTENT_PUBLISH,
         PLATFORM_PERMISSION.CONTENT_READ,
         PLATFORM_PERMISSION.CONTENT_UPDATE,
+        PLATFORM_PERMISSION.EXERCISES_WRITE,
+        PLATFORM_PERMISSION.PATHS_WRITE,
       ]);
       await expect(
         service.hasPermissions(principal, [
@@ -75,9 +78,11 @@ describe('PostgreSQL platform authorization', () => {
       ).resolves.toEqual({ changed: true });
       await expect(service.resolvePermissions(principal)).resolves.toEqual([
         PLATFORM_PERMISSION.ADMIN_DASHBOARD,
+        PLATFORM_PERMISSION.CHECKPOINTS_WRITE,
         PLATFORM_PERMISSION.CONTENT_CREATE,
         PLATFORM_PERMISSION.CONTENT_READ,
         PLATFORM_PERMISSION.CONTENT_UPDATE,
+        PLATFORM_PERMISSION.EXERCISES_WRITE,
       ]);
       await expect(
         service.hasPermissions(principal, [
@@ -95,7 +100,7 @@ describe('PostgreSQL platform authorization', () => {
         `SELECT count(*)::text AS count
          FROM stack_atlas.platform_role_permissions WHERE role_key = 'content-editor'`,
       );
-      expect(permissionCount.rows[0]?.count).toBe('4');
+      expect(permissionCount.rows[0]?.count).toBe('6');
 
       await pool!.query(
         'UPDATE stack_atlas.sessions SET revoked_at = now() WHERE id = $1',

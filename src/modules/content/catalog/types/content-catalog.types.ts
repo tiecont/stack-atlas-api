@@ -71,6 +71,8 @@ export interface ContentLifecycleRecord {
   contentType: 'article';
   slug: string;
   status: ContentStatus;
+  title?: string | null;
+  latestRevisionNumber?: number | null;
   latestRevisionId: string | null;
   publishedRevisionId: string | null;
   createdBy: string | null;
@@ -78,6 +80,49 @@ export interface ContentLifecycleRecord {
   archivedBy: string | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface ContentMetricsSummary {
+  total: number;
+  published: number;
+  inReview: number;
+  draft: number;
+  archived: number;
+}
+
+export interface ContentBlockDiffEntry {
+  id: string;
+  type: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface ContentRevisionDiffChange {
+  blockId: string;
+  kind: 'added' | 'removed' | 'modified' | 'unchanged';
+  beforeType?: string;
+  afterType?: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface ContentRevisionDiff {
+  contentId: string;
+  fromRevisionId: string;
+  fromRevisionNumber: number;
+  toRevisionId: string;
+  toRevisionNumber: number;
+  titleChanged: boolean;
+  descriptionChanged: boolean;
+  title: { from: string; to: string };
+  description: { from: string; to: string };
+  changes: ContentRevisionDiffChange[];
+  blocks: {
+    added: ContentBlockDiffEntry[];
+    removed: ContentBlockDiffEntry[];
+    modified: ContentBlockDiffEntry[];
+    unchangedCount: number;
+  };
 }
 
 export interface ContentRevisionRecord {

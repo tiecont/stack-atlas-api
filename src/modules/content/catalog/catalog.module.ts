@@ -7,6 +7,7 @@ import { SessionAuthGuard } from '../../identity/authentication/guards/session-a
 import { SessionModule } from '../../identity/session/session.module';
 import { PlatformAuthorizationModule } from '../../identity/platform-authorization/platform-authorization.module';
 import { PermissionGuard } from '../../identity/platform-authorization/guards/permission.guard';
+import { OrganizationsModule } from '../../organizations/organizations.module';
 import { AdminContentController } from './controllers/admin-content.controller';
 import { PublicContentController } from './controllers/public-content.controller';
 import { ContentCatalogRepository } from './repositories/content-catalog.repository';
@@ -20,6 +21,7 @@ import { GitContentImportService } from './services/git-content-import.service';
     AccountModule,
     SessionModule,
     PlatformAuthorizationModule,
+    OrganizationsModule,
   ],
   controllers: [AdminContentController, PublicContentController],
   providers: [

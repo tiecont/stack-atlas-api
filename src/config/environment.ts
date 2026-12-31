@@ -1,8 +1,31 @@
-import type { ApplicationConfig, NodeEnvironment } from './application-config';
+import type {
+  ApplicationConfig,
+  EmailConfig,
+  EmailProvider,
+  KafkaSaslConfig,
+  KafkaSaslMechanism,
+  KafkaTlsConfig,
+  LogLevelSetting,
+  NodeEnvironment,
+} from './application-config';
 import { API_PREFIX } from '../common/http/http.constants';
 
 const MAX_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
 const DEFAULT_WEB_ORIGIN = 'http://localhost:3001';
+const VALID_LOG_LEVELS = new Set<LogLevelSetting>([
+  'debug',
+  'verbose',
+  'info',
+  'warn',
+  'error',
+]);
+const VALID_EMAIL_PROVIDERS = new Set<EmailProvider>([
+  'disabled',
+  'console',
+  'smtp',
+  'ses',
+]);
+const DEFAULT_EMAIL_FROM = 'noreply@stack-atlas.local';
 
 function isNodeEnvironment(value: string): value is NodeEnvironment {
   return value === 'development' || value === 'test' || value === 'production';
@@ -31,7 +54,11 @@ function parseInteger(
   return parsed;
 }
 
-function parseOrigins(value: unknown, environment: NodeEnvironment): string[] {
+function parseOrigins(
+  value: unknown,
+  environment: NodeEnvironment,
+  allowInsecureLocalOrigins: boolean,
+): string[] {
   const raw = value === undefined ? DEFAULT_WEB_ORIGIN : String(value);
   const origins = raw
     .split(',')
@@ -51,10 +78,18 @@ function parseOrigins(value: unknown, environment: NodeEnvironment): string[] {
       throw new Error('CORS_ORIGINS must contain valid origin URLs.');
     }
 
+    const isLocalLoopback =
+      parsedOrigin.hostname === 'localhost' ||
+      parsedOrigin.hostname === '127.0.0.1';
+    const insecureDisallowed =
+      environment === 'production' &&
+      parsedOrigin.protocol !== 'https:' &&
+      !(allowInsecureLocalOrigins && isLocalLoopback);
+
     if (
       !['http:', 'https:'].includes(parsedOrigin.protocol) ||
       parsedOrigin.origin !== origin ||
-      (environment === 'production' && parsedOrigin.protocol !== 'https:')
+      insecureDisallowed
     ) {
       throw new Error(
         'CORS_ORIGINS must contain exact HTTP or HTTPS origins, using HTTPS in production.',
@@ -95,6 +130,77 @@ function parseBoolean(
   throw new Error(`${name} must be true or false.`);
 }
 
+function parseTrustProxy(value: unknown): boolean | number | string {
+  if (value === undefined) return false;
+  const raw = String(value).trim();
+  if (raw.length === 0 || raw.toLowerCase() === 'false') return false;
+  if (raw.toLowerCase() === 'true') return true;
+  if (/^\d+$/.test(raw)) {
+    const hops = Number(raw);
+    if (hops >= 0 && hops <= 10) return hops;
+  }
+  if (raw.length <= 128 && !/[\u0000-\u001f\u007f]/.test(raw)) {
+    return raw;
+  }
+  throw new Error(
+    'TRUST_PROXY must be a boolean, hop count (0-10), or subnet specifier.',
+  );
+}
+
+function parseOptionalRedisUrl(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const raw = String(value).trim();
+  if (raw.length === 0) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error('REDIS_URL must be a valid redis:// or rediss:// URL.');
+  }
+  if (!['redis:', 'rediss:'].includes(parsed.protocol) || !parsed.hostname) {
+    throw new Error('REDIS_URL must be a valid redis:// or rediss:// URL.');
+  }
+  return raw;
+}
+
+function parseLogLevel(value: unknown): LogLevelSetting {
+  if (value === undefined) return 'info';
+  const normalized = String(value).trim().toLowerCase() as LogLevelSetting;
+  if (!VALID_LOG_LEVELS.has(normalized)) {
+    throw new Error('LOG_LEVEL must be debug, verbose, info, warn, or error.');
+  }
+  return normalized;
+}
+
+function parseKafkaSasl(
+  values: Record<string, unknown>,
+): KafkaSaslConfig | undefined {
+  const rawMechanism = values['KAFKA_SASL_MECHANISM'];
+  if (rawMechanism === undefined || String(rawMechanism).trim().length === 0) {
+    return undefined;
+  }
+  const normalized = String(rawMechanism)
+    .trim()
+    .toLowerCase() as KafkaSaslMechanism;
+  if (
+    normalized !== 'plain' &&
+    normalized !== 'scram-sha-256' &&
+    normalized !== 'scram-sha-512'
+  ) {
+    throw new Error(
+      'KAFKA_SASL_MECHANISM must be plain, scram-sha-256, or scram-sha-512.',
+    );
+  }
+  const username = String(values['KAFKA_SASL_USERNAME'] ?? '').trim();
+  const password = String(values['KAFKA_SASL_PASSWORD'] ?? '');
+  if (!username || !password) {
+    throw new Error(
+      'KAFKA_SASL_USERNAME and KAFKA_SASL_PASSWORD are required when KAFKA_SASL_MECHANISM is set.',
+    );
+  }
+  return { mechanism: normalized, username, password };
+}
+
 function parseBoundedSetting(
   value: unknown,
   name: string,
@@ -112,6 +218,68 @@ function parseBoundedSetting(
     );
   }
   return raw;
+}
+
+function optionalTrimmed(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = String(value).trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parseEmailProvider(value: unknown): EmailProvider {
+  const trimmed = optionalTrimmed(value);
+  if (!trimmed) return 'console';
+  const normalized = trimmed.toLowerCase() as EmailProvider;
+  if (!VALID_EMAIL_PROVIDERS.has(normalized)) {
+    throw new Error('EMAIL_PROVIDER must be disabled, console, smtp, or ses.');
+  }
+  return normalized;
+}
+
+function parseEmailFrom(value: unknown): string {
+  const trimmed = optionalTrimmed(value) ?? DEFAULT_EMAIL_FROM;
+  if (
+    trimmed.length > 254 ||
+    /[\u0000-\u0020\u007f]/.test(trimmed) ||
+    !trimmed.includes('@')
+  ) {
+    throw new Error('EMAIL_FROM must be a valid email address.');
+  }
+  return trimmed;
+}
+
+function parseOptionalEmailConfig(
+  values: Record<string, unknown>,
+): EmailConfig {
+  const provider = parseEmailProvider(values['EMAIL_PROVIDER']);
+  const from = parseEmailFrom(values['EMAIL_FROM']);
+  const smtpHost = optionalTrimmed(values['SMTP_HOST']);
+  if (
+    smtpHost &&
+    (smtpHost.length > 255 || /[\u0000-\u0020\u007f]/.test(smtpHost))
+  ) {
+    throw new Error('SMTP_HOST must be a valid hostname without whitespace.');
+  }
+  const rawSmtpPort = optionalTrimmed(values['SMTP_PORT']);
+  const smtpPort =
+    rawSmtpPort !== undefined
+      ? parseInteger(rawSmtpPort, 'SMTP_PORT', 587, 1, 65_535)
+      : smtpHost
+        ? 587
+        : undefined;
+  const sesRegion = optionalTrimmed(values['SES_REGION']);
+  if (sesRegion && !/^[a-z]{2}-[a-z0-9-]+-\d$/.test(sesRegion)) {
+    throw new Error(
+      'SES_REGION must be a valid AWS region identifier (e.g. us-east-1).',
+    );
+  }
+  return {
+    provider,
+    from,
+    ...(smtpHost ? { smtpHost } : {}),
+    ...(smtpPort !== undefined ? { smtpPort } : {}),
+    ...(sesRegion ? { sesRegion } : {}),
+  };
 }
 
 export function validateEnvironment(
@@ -161,6 +329,56 @@ export function validateEnvironment(
   if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/.test(cookieName)) {
     throw new Error('SESSION_COOKIE_NAME must be a valid cookie name.');
   }
+  const sessionCookieSecure =
+    values['SESSION_COOKIE_SECURE'] === undefined
+      ? nodeEnvironment === 'production'
+      : parseBoolean(
+          values['SESSION_COOKIE_SECURE'],
+          'SESSION_COOKIE_SECURE',
+          nodeEnvironment === 'production',
+        );
+  if (
+    (cookieName.startsWith('__Host-') || cookieName.startsWith('__Secure-')) &&
+    !sessionCookieSecure
+  ) {
+    throw new Error(
+      'SESSION_COOKIE_NAME with __Host- or __Secure- prefix requires SESSION_COOKIE_SECURE=true.',
+    );
+  }
+  const cookiePath = cookieName.startsWith('__Host-') ? '/' : `/${API_PREFIX}`;
+
+  const ssoEncryptionKey = optionalTrimmed(values['SSO_ENCRYPTION_KEY']);
+  if (nodeEnvironment === 'production') {
+    if (!ssoEncryptionKey || ssoEncryptionKey.length < 32) {
+      throw new Error(
+        'SSO_ENCRYPTION_KEY must be configured with at least 32 characters in production.',
+      );
+    }
+  }
+  const publicApiBaseUrl = optionalTrimmed(values['PUBLIC_API_BASE_URL']);
+  if (publicApiBaseUrl) {
+    let parsedPublicUrl: URL;
+    try {
+      parsedPublicUrl = new URL(publicApiBaseUrl);
+    } catch {
+      throw new Error('PUBLIC_API_BASE_URL must be a valid HTTP or HTTPS URL.');
+    }
+    if (!['http:', 'https:'].includes(parsedPublicUrl.protocol)) {
+      throw new Error('PUBLIC_API_BASE_URL must use http or https.');
+    }
+  }
+
+  const allowInsecureLocalOrigins = parseBoolean(
+    values['ALLOW_INSECURE_LOCAL_ORIGINS'],
+    'ALLOW_INSECURE_LOCAL_ORIGINS',
+    false,
+  );
+  const trustProxy = parseTrustProxy(values['TRUST_PROXY']);
+  const openApiDocsEnabled = parseBoolean(
+    values['OPENAPI_DOCS_ENABLED'],
+    'OPENAPI_DOCS_ENABLED',
+    nodeEnvironment !== 'production',
+  );
 
   const kafkaBrokers = parseKafkaBrokers(values['KAFKA_BROKERS']);
   const kafkaClientId = parseBoundedSetting(
@@ -189,6 +407,35 @@ export function validateEnvironment(
     1,
     100,
   );
+  const outboxRelayEnabled = parseBoolean(
+    values['OUTBOX_RELAY_ENABLED'],
+    'OUTBOX_RELAY_ENABLED',
+    true,
+  );
+  const outboxRelayOnly = parseBoolean(
+    values['OUTBOX_RELAY_ONLY'],
+    'OUTBOX_RELAY_ONLY',
+    false,
+  );
+  const kafkaTlsEnabled = parseBoolean(
+    values['KAFKA_TLS_ENABLED'],
+    'KAFKA_TLS_ENABLED',
+    false,
+  );
+  const kafkaTls: KafkaTlsConfig | undefined = kafkaTlsEnabled
+    ? {
+        enabled: true,
+        ...(optionalTrimmed(values['KAFKA_TLS_CA_FILE'])
+          ? { caFile: optionalTrimmed(values['KAFKA_TLS_CA_FILE']) }
+          : {}),
+        rejectUnauthorized: parseBoolean(
+          values['KAFKA_TLS_REJECT_UNAUTHORIZED'],
+          'KAFKA_TLS_REJECT_UNAUTHORIZED',
+          true,
+        ),
+      }
+    : undefined;
+  const kafkaSasl = parseKafkaSasl(values);
 
   const defaultRateLimitMax = nodeEnvironment === 'test' ? 200 : 10;
   const defaultSubmissionRateLimitMax = nodeEnvironment === 'test' ? 200 : 30;
@@ -246,6 +493,16 @@ export function validateEnvironment(
     1,
     86_400,
   );
+  const publicSearchConfigured =
+    values['RATE_LIMIT_PUBLIC_SEARCH_MAX'] !== undefined ||
+    values['RATE_LIMIT_PUBLIC_SEARCH_WINDOW_SECONDS'] !== undefined;
+  const publicCatalogConfigured =
+    values['RATE_LIMIT_PUBLIC_CATALOG_MAX'] !== undefined ||
+    values['RATE_LIMIT_PUBLIC_CATALOG_WINDOW_SECONDS'] !== undefined;
+  const redisUrl = parseOptionalRedisUrl(values['REDIS_URL']);
+  const logLevel = parseLogLevel(values['LOG_LEVEL']);
+  const metricsBearerToken = optionalTrimmed(values['METRICS_BEARER_TOKEN']);
+  const emailConfig = parseOptionalEmailConfig(values);
 
   const application: ApplicationConfig = {
     environment: nodeEnvironment,
@@ -256,13 +513,19 @@ export function validateEnvironment(
     },
     http: {
       apiPrefix: API_PREFIX,
-      corsOrigins: parseOrigins(values['CORS_ORIGINS'], nodeEnvironment),
+      corsOrigins: parseOrigins(
+        values['CORS_ORIGINS'],
+        nodeEnvironment,
+        allowInsecureLocalOrigins,
+      ),
+      trustProxy,
+      openApiDocsEnabled,
     },
     session: {
       cookieName,
-      cookiePath: `/${API_PREFIX}`,
+      cookiePath,
       ttlSeconds,
-      secure: nodeEnvironment === 'production',
+      secure: sessionCookieSecure,
     },
     kafka: {
       brokers: kafkaBrokers,
@@ -270,6 +533,12 @@ export function validateEnvironment(
       consumerGroupId: kafkaConsumerGroupId,
       outboxPollIntervalMs: kafkaOutboxPollIntervalMs,
       outboxBatchSize: kafkaOutboxBatchSize,
+      ...(values['OUTBOX_RELAY_ENABLED'] !== undefined
+        ? { outboxRelayEnabled }
+        : {}),
+      ...(values['OUTBOX_RELAY_ONLY'] !== undefined ? { outboxRelayOnly } : {}),
+      ...(kafkaTls ? { tls: kafkaTls } : {}),
+      ...(kafkaSasl ? { sasl: kafkaSasl } : {}),
     },
     rateLimit: {
       enabled: rateLimitEnabled,
@@ -286,7 +555,70 @@ export function validateEnvironment(
         maxRequests: submissionCreateMaxRequests,
         windowSeconds: submissionCreateWindowSeconds,
       },
+      ...(publicSearchConfigured
+        ? {
+            publicSearch: {
+              maxRequests: parseInteger(
+                values['RATE_LIMIT_PUBLIC_SEARCH_MAX'],
+                'RATE_LIMIT_PUBLIC_SEARCH_MAX',
+                nodeEnvironment === 'test' ? 500 : 60,
+                1,
+                10_000,
+              ),
+              windowSeconds: parseInteger(
+                values['RATE_LIMIT_PUBLIC_SEARCH_WINDOW_SECONDS'],
+                'RATE_LIMIT_PUBLIC_SEARCH_WINDOW_SECONDS',
+                60,
+                1,
+                86_400,
+              ),
+            },
+          }
+        : {}),
+      ...(publicCatalogConfigured
+        ? {
+            publicCatalog: {
+              maxRequests: parseInteger(
+                values['RATE_LIMIT_PUBLIC_CATALOG_MAX'],
+                'RATE_LIMIT_PUBLIC_CATALOG_MAX',
+                nodeEnvironment === 'test' ? 500 : 120,
+                1,
+                10_000,
+              ),
+              windowSeconds: parseInteger(
+                values['RATE_LIMIT_PUBLIC_CATALOG_WINDOW_SECONDS'],
+                'RATE_LIMIT_PUBLIC_CATALOG_WINDOW_SECONDS',
+                60,
+                1,
+                86_400,
+              ),
+            },
+          }
+        : {}),
+      ...(redisUrl ? { redisUrl } : {}),
     },
+    observability: {
+      logLevel,
+      ...(metricsBearerToken ? { metricsBearerToken } : {}),
+    },
+    enterprise: {
+      ...(optionalTrimmed(values['STRIPE_WEBHOOK_SECRET'])
+        ? {
+            stripeWebhookSecret: optionalTrimmed(
+              values['STRIPE_WEBHOOK_SECRET'],
+            ),
+          }
+        : {}),
+      ...(ssoEncryptionKey ? { ssoEncryptionKey } : {}),
+      ...(publicApiBaseUrl ? { publicApiBaseUrl } : {}),
+      ...(optionalTrimmed(values['AI_COPILOT_ENDPOINT'])
+        ? { aiCopilotEndpoint: optionalTrimmed(values['AI_COPILOT_ENDPOINT']) }
+        : {}),
+      ...(optionalTrimmed(values['AI_COPILOT_API_KEY'])
+        ? { aiCopilotApiKey: optionalTrimmed(values['AI_COPILOT_API_KEY']) }
+        : {}),
+    },
+    email: emailConfig,
   };
 
   return { ...values, application };

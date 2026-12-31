@@ -47,6 +47,10 @@ export async function generateOpenApiDocument() {
   for (const [key, fallback] of Object.entries(DEFAULT_OPENAPI_ENV)) {
     process.env[key] ??= fallback;
   }
+  // Never start Kafka consumers/relays or external Redis sockets during static OpenAPI export.
+  process.env['KAFKA_BROKERS'] = '';
+  process.env['REDIS_URL'] = '';
+  process.env['OUTBOX_RELAY_ENABLED'] = 'false';
 
   const [
     { AppModule },
@@ -67,7 +71,7 @@ export async function generateOpenApiDocument() {
     const openApiConfig = new DocumentBuilder()
       .setTitle('Stack Atlas API')
       .setDescription('Business and control-plane API for Stack Atlas.')
-      .setVersion('0.1.0')
+      .setVersion('1.0.0')
       .addCookieAuth(
         'sessionCookie',
         { type: 'apiKey', in: 'cookie', name: config.session.cookieName },

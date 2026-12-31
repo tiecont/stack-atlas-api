@@ -1,5 +1,5 @@
 # Multi-repo local/integration platform topology combining PostgreSQL 16,
-# Redpanda (Kafka protocol), stack-atlas-api, stack-atlas-engine, and stack-atlas Web.
+# Redis 7, Redpanda (Kafka protocol), stack-atlas-api, stack-atlas-engine, and stack-atlas Web.
 # Usage:
 #   docker compose -f compose.platform.yaml config --quiet
 #   ENGINE_CONTEXT=../engine WEB_CONTEXT=../web docker compose -f compose.platform.yaml up -d --build
@@ -24,6 +24,21 @@ services:
       timeout: 5s
       retries: 12
       start_period: 5s
+    networks:
+      - platform
+
+  redis:
+    image: redis:7-alpine
+    container_name: stack-atlas-platform-redis
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-16379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
     networks:
       - platform
 
@@ -53,6 +68,8 @@ services:
       - internal://redpanda:8082,external://127.0.0.1:18082
     ports:
       - "127.0.0.1:${REDPANDA_KAFKA_PORT:-19092}:19092"
+    volumes:
+      - platform_redpanda_data:/var/lib/redpanda/data
     healthcheck:
       test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
       interval: 5s
@@ -67,29 +84,46 @@ services:
       context: .
       target: production
     container_name: stack-atlas-platform-api
+    stop_grace_period: 25s
     ports:
       - "127.0.0.1:${API_PORT:-18080}:3000"
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       PORT: "3000"
+      TRUST_PROXY: ${TRUST_PROXY:-1}
+      OPENAPI_DOCS_ENABLED: ${OPENAPI_DOCS_ENABLED:-false}
+      ALLOW_INSECURE_LOCAL_ORIGINS: ${ALLOW_INSECURE_LOCAL_ORIGINS:-true}
       DB_POOL_MAX: ${DB_POOL_MAX:-10}
       DATABASE_URL: postgresql://${POSTGRES_USER:-stack_atlas}:${POSTGRES_PASSWORD:-stack_atlas_local}@postgres:5432/${POSTGRES_DB:-stack_atlas}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:13000,http://localhost:13000}
       SESSION_COOKIE_NAME: ${SESSION_COOKIE_NAME:-stack_atlas_session}
       SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-604800}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      SSO_ENCRYPTION_KEY: ${SSO_ENCRYPTION_KEY:-local-dev-sso-encryption-key-minimum-32-chars}
+      METRICS_BEARER_TOKEN: ${METRICS_BEARER_TOKEN:-local-dev-metrics-token}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       KAFKA_BROKERS: redpanda:9092
       KAFKA_CLIENT_ID: ${KAFKA_CLIENT_ID:-stack-atlas-api}
       KAFKA_CONSUMER_GROUP_ID: ${KAFKA_CONSUMER_GROUP_ID:-stack-atlas-api-execution-results}
       KAFKA_OUTBOX_POLL_INTERVAL_MS: ${KAFKA_OUTBOX_POLL_INTERVAL_MS:-250}
       KAFKA_OUTBOX_BATCH_SIZE: ${KAFKA_OUTBOX_BATCH_SIZE:-50}
+      OUTBOX_RELAY_ENABLED: ${OUTBOX_RELAY_ENABLED:-true}
+      OUTBOX_RELAY_ONLY: ${OUTBOX_RELAY_ONLY:-false}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-console}
+      EMAIL_FROM: ${EMAIL_FROM:-noreply@stack-atlas.local}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SES_REGION: ${SES_REGION:-}
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       redpanda:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/v1/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/v1/health/ready').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -100,12 +134,13 @@ services:
     build:
       context: ${ENGINE_CONTEXT:-../engine}
     container_name: stack-atlas-platform-engine
+    stop_grace_period: 35s
     ports:
       - "127.0.0.1:${ENGINE_METRICS_PORT:-18081}:18081"
     environment:
       ENGINE_LOG_LEVEL: ${ENGINE_LOG_LEVEL:-info}
       ENGINE_METRICS_ADDR: 0.0.0.0:18081
-      ENGINE_SHUTDOWN_TIMEOUT: ${ENGINE_SHUTDOWN_TIMEOUT:-10s}
+      ENGINE_SHUTDOWN_TIMEOUT: ${ENGINE_SHUTDOWN_TIMEOUT:-35s}
       ENGINE_IDEMPOTENCY_MAX_ENTRIES: ${ENGINE_IDEMPOTENCY_MAX_ENTRIES:-4096}
       ENGINE_IDEMPOTENCY_TTL: ${ENGINE_IDEMPOTENCY_TTL:-24h}
       ENGINE_SANDBOX_ALLOW_HOST_FALLBACK: ${ENGINE_SANDBOX_ALLOW_HOST_FALLBACK:-false}
@@ -115,7 +150,14 @@ services:
       ENGINE_KAFKA_RESULT_TOPIC: execution.result.v1
       ENGINE_KAFKA_QUARANTINE_TOPIC: execution.dlq.v1
     security_opt:
-      - seccomp:unconfined
+      - apparmor:unconfined
+      - seccomp:${ENGINE_SECCOMP_PROFILE:-../deploy/seccomp/engine-sandbox.json}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:18081/readyz >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
     depends_on:
       redpanda:
         condition: service_healthy
@@ -125,7 +167,10 @@ services:
   web:
     build:
       context: ${WEB_CONTEXT:-../web}
+      args:
+        NEXT_PUBLIC_API_BASE_URL: http://127.0.0.1:${API_PORT:-18080}/api/v1/
     container_name: stack-atlas-platform-web
+    stop_grace_period: 15s
     ports:
       - "127.0.0.1:${WEB_PORT:-13000}:3000"
     environment:
@@ -133,6 +178,12 @@ services:
       PORT: "3000"
       STACK_ATLAS_WEB_PLATFORM: ${STACK_ATLAS_WEB_PLATFORM:-learner}
       API_BASE_URL: http://api:3000/api/v1/
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/healthz/').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
     depends_on:
       api:
         condition: service_healthy
@@ -141,6 +192,7 @@ services:
 
 volumes:
   platform_postgres_data:
+  platform_redpanda_data:
 
 networks:
   platform:

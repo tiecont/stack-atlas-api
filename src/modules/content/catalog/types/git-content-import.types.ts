@@ -46,6 +46,26 @@ export interface GitContentRelationships {
   legacyUrls: string[];
 }
 
+export interface GitContentCheckpointQuestion {
+  id: string;
+  sectionAnchor?: string;
+  prompt: string;
+  promptVi?: string;
+  options: string[];
+  optionsVi?: string[];
+  correctIndex: number;
+  explanation: string;
+  explanationVi?: string;
+}
+
+export interface GitContentCheckpointRecord {
+  articleSlug: string;
+  title: string;
+  passingScore: number;
+  questions: GitContentCheckpointQuestion[];
+  sourcePath: string;
+}
+
 export interface GitContentSourceArticle {
   sourceId: string | null;
   contentKey: string | null;
@@ -54,6 +74,7 @@ export interface GitContentSourceArticle {
   description: string | null;
   sourceStatus: string | null;
   document: ContentDocumentV1 | null;
+  checkpoint?: GitContentCheckpointRecord | null;
   sourceFiles: string[];
   sourceChecksumSha256: string | null;
   relationships: GitContentRelationships;

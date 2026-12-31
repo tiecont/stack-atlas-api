@@ -34,7 +34,11 @@ import { ProblemDetailsDto } from '../../../../common/openapi/problem-details.dt
 import { problemDetailsResponse } from '../../../../common/openapi/problem-response';
 import { AccountResponseDto } from '../../account/dto/account.dto';
 import { AuthenticationService } from '../services/authentication.service';
-import { LoginDto } from '../dto/authentication.dto';
+import {
+  LoginDto,
+  PasswordResetConfirmDto,
+  PasswordResetRequestDto,
+} from '../dto/authentication.dto';
 import {
   SessionAuthGuard,
   type AuthenticatedRequest,
@@ -55,18 +59,28 @@ export class AuthenticationController {
   @RateLimit('auth_login')
   @HttpCode(HttpStatus.OK)
   @Header('Cache-Control', 'no-store')
-  @ApiOperation({ summary: 'Create a session with an account and password' })
+  @ApiOperation({
+    summary:
+      'Create a session with an account, password, and optional TOTP MFA code',
+  })
   @ApiOkResponse({ type: AccountResponseDto })
   @ApiResponse(problemDetailsResponse(400, 'Invalid login data'))
-  @ApiResponse(problemDetailsResponse(401, 'Email or password is incorrect'))
+  @ApiResponse(
+    problemDetailsResponse(401, 'Email, password, or MFA code is incorrect'),
+  )
   @ApiResponse(problemDetailsResponse(403, 'Origin is not allowed'))
+  @ApiResponse(problemDetailsResponse(423, 'Account is temporarily locked'))
   @ApiResponse(problemDetailsResponse(429, 'Too many login attempts'))
   async login(
     @Body() input: LoginDto,
+    @Req() request: Request,
     @Res({ passthrough: true }) response: Response,
   ): Promise<AccountResponseDto> {
     try {
-      const account = await this.authentication.login(input, response);
+      const account = await this.authentication.login(input, response, {
+        userAgent: request.get('user-agent') ?? null,
+        ipAddress: request.ip ?? null,
+      });
       setRequestContextAccountId(account.id);
       this.logger?.logEvent(
         'info',
@@ -116,6 +130,59 @@ export class AuthenticationController {
         sessionId: request.principal.sessionId,
       },
       AuthenticationController.name,
+    );
+  }
+
+  @Post('logout-all')
+  @UseGuards(SessionAuthGuard, OriginGuard)
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @ApiCookieAuth('sessionCookie')
+  @ApiOperation({
+    summary:
+      'Revoke all active sessions for the authenticated account across all devices',
+  })
+  async logoutAll(
+    @Req() request: Request & AuthenticatedRequest,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<{ revokedSessions: number }> {
+    const revokedSessions = await this.authentication.logoutAll(
+      request.principal.accountId,
+    );
+    this.authentication.clearCookie(response);
+    return { revokedSessions };
+  }
+
+  @Post('password-reset/request')
+  @UseGuards(OriginGuard, RateLimitGuard)
+  @RateLimit('auth_login')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary:
+      'Request a time-limited password reset token without leaking account existence',
+  })
+  requestPasswordReset(
+    @Body() input: PasswordResetRequestDto,
+  ): Promise<{ accepted: true }> {
+    return this.authentication.requestPasswordReset(input.email);
+  }
+
+  @Post('password-reset/confirm')
+  @UseGuards(OriginGuard, RateLimitGuard)
+  @RateLimit('auth_login')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary:
+      'Confirm a password reset token, update password, and revoke existing sessions',
+  })
+  confirmPasswordReset(
+    @Body() input: PasswordResetConfirmDto,
+  ): Promise<{ updated: true }> {
+    return this.authentication.confirmPasswordReset(
+      input.token,
+      input.newPassword,
     );
   }
 }

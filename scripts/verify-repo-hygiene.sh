@@ -14,7 +14,8 @@ while IFS= read -r -d '' file_path; do
     build/*|*/build/*|\
     .next/*|*/.next/*|\
     target/*|*/target/*|\
-    coverage/*|*/coverage/*)
+    coverage/*|*/coverage/*|\
+    *-reports/*|*/*-reports/*)
       violations+=("Forbidden tracked artifact directory: $file_path")
       continue
       ;;

@@ -18,6 +18,69 @@ describe('PostgreSQL migrations', () => {
   const runMigrations = (direction: 'up' | 'down' | 'down-all') =>
     migrate(direction, databaseUrl);
 
+  async function getNextFeatureRollbackName(): Promise<string | null> {
+    const exists = await pool!.query<{ tbl: string | null }>(
+      "SELECT to_regclass('public.stack_atlas_migration_history') AS tbl",
+    );
+    if (!exists.rows[0]?.tbl) return null;
+    const result = await pool!.query<{
+      migration_name: string;
+      migration_kind: 'schema' | 'data';
+    }>(
+      'SELECT migration_name, migration_kind FROM public.stack_atlas_migration_history',
+    );
+    if (result.rows.length === 0) return null;
+    const kindOrder = { data: 0, schema: 1 };
+    const extractTimestamp = (name: string) =>
+      /\/(\d{13})-/.exec(name)?.[1] ?? '';
+    const sorted = [...result.rows].sort(
+      (left, right) =>
+        kindOrder[left.migration_kind] - kindOrder[right.migration_kind] ||
+        extractTimestamp(right.migration_name).localeCompare(
+          extractTimestamp(left.migration_name),
+        ),
+    );
+    return sorted[0]?.migration_name ?? null;
+  }
+
+  async function rollbackUntilNextIsFeature(
+    targetSuffix: string,
+  ): Promise<void> {
+    for (let step = 0; step < 50; step += 1) {
+      const next = await getNextFeatureRollbackName();
+      if (!next) {
+        throw new Error(`Feature migration ${targetSuffix} is not applied.`);
+      }
+      if (next.endsWith(targetSuffix)) return;
+      await runMigrations('down');
+    }
+    throw new Error(`Exceeded rollback steps waiting for ${targetSuffix}.`);
+  }
+
+  async function rollbackUntilLegacyCount(
+    targetLegacyCount: number,
+  ): Promise<void> {
+    for (let step = 0; step < 50; step += 1) {
+      const nextFeature = await getNextFeatureRollbackName();
+      if (!nextFeature) {
+        const legacy = await pool!.query<{ count: number }>(
+          'SELECT count(*)::int AS count FROM public.pgmigrations',
+        );
+        const current = legacy.rows[0]?.count ?? 0;
+        if (current === targetLegacyCount) return;
+        if (current < targetLegacyCount) {
+          throw new Error(
+            `Legacy migration count ${current} is already below ${targetLegacyCount}.`,
+          );
+        }
+      }
+      await runMigrations('down');
+    }
+    throw new Error(
+      `Exceeded rollback steps waiting for legacy count ${targetLegacyCount}.`,
+    );
+  }
+
   beforeAll(async () => {
     await runMigrations('up');
     pool = new Pool({ connectionString: databaseUrl });
@@ -160,7 +223,7 @@ describe('PostgreSQL migrations', () => {
            id, account_id, exercise_id, exercise_version, runtime,
            source_files_json, grader_spec_json, limits_json, status
          )
-         VALUES ($1, $2, 'go-two-sum', '1.0.0', 'python', '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, 'QUEUED')`,
+         VALUES ($1, $2, 'go-two-sum', '1.0.0', 'rust', '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, 'QUEUED')`,
         [randomUUID(), accountId],
       ),
     ).rejects.toMatchObject({ code: '23514' });
@@ -220,7 +283,7 @@ describe('PostgreSQL migrations', () => {
   });
 
   it('enforces canonical immutable route history and protects populated rollback', async () => {
-    await runMigrations('down');
+    await rollbackUntilNextIsFeature('AddContentRouteRedirects.ts');
     const contentId = randomUUID();
     const slug = `articles/architecture/route-history-${randomUUID()}`;
     await pool!.query(
@@ -339,11 +402,7 @@ describe('PostgreSQL migrations', () => {
   });
 
   it('preserves published state when upgrading a legacy item with a publication pointer', async () => {
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
+    await rollbackUntilNextIsFeature('AddContentLifecycle.ts');
     await runMigrations('down');
     const accountId = randomUUID();
     const contentId = randomUUID();
@@ -399,11 +458,7 @@ describe('PostgreSQL migrations', () => {
       latest_revision_id: revisionId,
       published_revision_id: revisionId,
     });
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
+    await rollbackUntilNextIsFeature('AddContentLifecycle.ts');
     await expect(runMigrations('down')).rejects.toThrow(
       'Refusing to roll back content lifecycle metadata while content items exist',
     );
@@ -445,10 +500,7 @@ describe('PostgreSQL migrations', () => {
       [randomUUID(), contentId, revisionId, accountId],
     );
 
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
+    await rollbackUntilNextIsFeature('AddContentPublicationActor.ts');
     await expect(runMigrations('down')).rejects.toThrow(
       'Refusing to remove recorded publication actor attribution',
     );
@@ -467,15 +519,7 @@ describe('PostgreSQL migrations', () => {
   });
 
   it('normalizes upgrade rows and refuses normalization collisions without data loss', async () => {
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
+    await rollbackUntilLegacyCount(2);
     await pool!.query(
       'ALTER TABLE stack_atlas.users DROP CONSTRAINT users_email_normalized',
     );
@@ -641,16 +685,7 @@ describe('PostgreSQL migrations', () => {
     await pool!.query(
       'CREATE TABLE stack_atlas.migration_safety_probe (id integer)',
     );
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
-    await runMigrations('down');
+    await rollbackUntilLegacyCount(1);
     await expect(runMigrations('down')).rejects.toThrow(
       'Refusing to drop the non-empty stack_atlas schema',
     );

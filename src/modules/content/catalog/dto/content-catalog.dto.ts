@@ -39,6 +39,99 @@ export class ListContentQueryDto {
   @IsOptional()
   @IsIn(Object.values(CONTENT_STATUS))
   status?: ContentStatus;
+
+  @ApiPropertyOptional({ maxLength: 160 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  q?: string;
+}
+
+export class ContentDiffQueryDto {
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  fromRevisionId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  toRevisionId!: string;
+}
+
+export class ContentMetricsResponseDto {
+  @ApiProperty()
+  total!: number;
+
+  @ApiProperty()
+  published!: number;
+
+  @ApiProperty()
+  inReview!: number;
+
+  @ApiProperty()
+  draft!: number;
+
+  @ApiProperty()
+  archived!: number;
+}
+
+export class ContentRevisionDiffResponseDto {
+  @ApiProperty({ format: 'uuid' })
+  contentId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  fromRevisionId!: string;
+
+  @ApiProperty()
+  fromRevisionNumber!: number;
+
+  @ApiProperty({ format: 'uuid' })
+  toRevisionId!: string;
+
+  @ApiProperty()
+  toRevisionNumber!: number;
+
+  @ApiProperty()
+  titleChanged!: boolean;
+
+  @ApiProperty()
+  descriptionChanged!: boolean;
+
+  @ApiProperty({ type: 'object', additionalProperties: true })
+  title!: { from: string; to: string };
+
+  @ApiProperty({ type: 'object', additionalProperties: true })
+  description!: { from: string; to: string };
+
+  @ApiProperty({
+    type: 'array',
+    items: { type: 'object', additionalProperties: true },
+  })
+  changes!: Array<{
+    blockId: string;
+    kind: 'added' | 'removed' | 'modified' | 'unchanged';
+    beforeType?: string;
+    afterType?: string;
+    before?: unknown;
+    after?: unknown;
+  }>;
+
+  @ApiProperty({ type: 'object', additionalProperties: true })
+  blocks!: {
+    added: Array<{ id: string; type: string; after?: unknown }>;
+    removed: Array<{ id: string; type: string; before?: unknown }>;
+    modified: Array<{
+      id: string;
+      type: string;
+      before?: unknown;
+      after?: unknown;
+    }>;
+    unchangedCount: number;
+  };
+}
+
+export class ResolveRedirectResponseDto {
+  @ApiPropertyOptional({ nullable: true, type: 'string' })
+  targetSlug!: string | null;
 }
 
 export class ListRevisionsQueryDto {
@@ -147,6 +240,7 @@ export class ContentDocumentResponseDto {
             'table',
             'divider',
             'related_content',
+            'diagram',
           ],
         },
         version: { type: 'integer', enum: [1] },
@@ -173,6 +267,12 @@ export class ContentItemResponseDto {
 
   @ApiProperty({ enum: Object.values(CONTENT_STATUS) })
   status!: ContentStatus;
+
+  @ApiPropertyOptional({ nullable: true, type: 'string' })
+  title?: string | null;
+
+  @ApiPropertyOptional({ nullable: true, type: 'integer' })
+  latestRevisionNumber?: number | null;
 
   @ApiPropertyOptional({ format: 'uuid', nullable: true })
   latestRevisionId!: string | null;

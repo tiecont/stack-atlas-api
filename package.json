@@ -1,6 +1,6 @@
 {
   "name": "stack-atlas-api",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Stack Atlas business and control-plane API",
   "engines": {
@@ -47,7 +47,7 @@
     "dotenv": "^17.2.2",
     "kafkajs": "^2.2.4",
     "node-pg-migrate": "^9.0.0",
-    "parse5": "^8.0.1",
+    "parse5": "^8.1.1",
     "pg": "^8.23.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2",

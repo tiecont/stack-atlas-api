@@ -7,7 +7,10 @@ import { StructuredLoggerService } from './common/observability/structured-logge
 import { getApplicationConfig } from './config/application-config';
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create(AppModule, { bufferLogs: true });
+  const app = await NestFactory.create(AppModule, {
+    bufferLogs: true,
+    bodyParser: false,
+  });
   app.useLogger(app.get(StructuredLoggerService));
   configureHttp(app);
   app.enableShutdownHooks();

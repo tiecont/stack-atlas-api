@@ -5,6 +5,14 @@ export const PLATFORM_PERMISSION = {
   CONTENT_UPDATE: 'content:update',
   CONTENT_PUBLISH: 'content:publish',
   CONTENT_ARCHIVE: 'content:archive',
+  USERS_READ: 'users:read',
+  USERS_MANAGE_ROLES: 'users:manage_roles',
+  EXERCISES_WRITE: 'exercises:write',
+  PATHS_WRITE: 'paths:write',
+  CHECKPOINTS_WRITE: 'checkpoints:write',
+  EXECUTION_OPS_READ: 'execution:ops_read',
+  EXECUTION_OPS_REPLAY: 'execution:ops_replay',
+  ORGS_MANAGE_PLANS: 'orgs:manage_plans',
 } as const;
 
 export type PlatformPermission =

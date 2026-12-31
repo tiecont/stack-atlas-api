@@ -1,7 +1,9 @@
 import { StructuredProblemException } from '../../../../common/errors/problem-details';
 import { ExecutionContractValidationError } from '../../contracts/execution-contract-v1';
+import { ExerciseNotFoundError } from '../../exercises/types/exercises.types';
 import {
   InvalidIdempotencyKeyError,
+  InvalidSubmissionCursorError,
   StaleSubmissionTransitionError,
   SubmissionIdempotencyConflictError,
   SubmissionNotFoundError,
@@ -23,11 +25,25 @@ export async function withSubmissionsProblems<T>(
 function toSubmissionProblem(
   error: unknown,
 ): StructuredProblemException | null {
+  if (error instanceof ExerciseNotFoundError) {
+    return new StructuredProblemException(
+      404,
+      'exercise_not_found',
+      error.message,
+    );
+  }
   if (error instanceof SubmissionNotFoundError) {
     return new StructuredProblemException(
       404,
       'submission_not_found',
       'The requested submission was not found.',
+    );
+  }
+  if (error instanceof InvalidSubmissionCursorError) {
+    return new StructuredProblemException(
+      400,
+      'invalid_pagination_cursor',
+      error.message,
     );
   }
   if (error instanceof InvalidIdempotencyKeyError) {

@@ -3,14 +3,26 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   EXECUTION_CONTRACT_LIMITS_V1,
+  EXECUTION_RUNTIME_GRADER_MODES,
+  EXECUTION_RUNTIMES,
   EXECUTION_TERMINAL_STATUSES,
   ExecutionContractValidationError,
+  isForbiddenLearnerTestFilename,
+  readExecutionKafkaHeader,
   type ExecutionRequestedEventV1,
   type ExecutionResultEventV1,
+  validateExecutionDlqEvent,
   validateExecutionEvent,
   validateExecutionRequestedEvent,
   validateExecutionResultEvent,
 } from '../../../src/modules/execution/contracts/execution-contract-v1';
+
+const dlqFixture = JSON.parse(
+  readFileSync(
+    resolve(process.cwd(), 'test/fixtures/execution/execution-dlq-v1.json'),
+    'utf8',
+  ),
+) as unknown;
 
 const requestedFixture = JSON.parse(
   readFileSync(
@@ -344,10 +356,9 @@ describe('Execution Event Contract V1', () => {
     );
 
     const badRuntime = cloneRequested();
-    (badRuntime.data as unknown as Record<string, unknown>)['runtime'] =
-      'python';
+    (badRuntime.data as unknown as Record<string, unknown>)['runtime'] = 'ruby';
     expect(() => validateExecutionRequestedEvent(badRuntime)).toThrow(
-      'event.data.runtime must be go.',
+      'event.data.runtime must be one of go, python, javascript, sql.',
     );
 
     const badGraderMode = cloneRequested();
@@ -355,16 +366,73 @@ describe('Execution Event Contract V1', () => {
       'mode'
     ] = 'pytest';
     expect(() => validateExecutionRequestedEvent(badGraderMode)).toThrow(
-      'event.data.grader_spec.mode must be go_test.',
+      'event.data.grader_spec.mode must be one of go_test, python_unittest, node_test, sql_assert.',
     );
 
-    for (const badPkg of ['/abs/pkg', '../pkg', '-exec=sh', 'pkg with space']) {
+    const mismatchedPair = cloneRequested();
+    mismatchedPair.data.runtime = 'python';
+    mismatchedPair.data.grader_spec.mode = 'go_test';
+    expect(() => validateExecutionRequestedEvent(mismatchedPair)).toThrow(
+      'event.data.grader_spec.mode must be python_unittest for runtime python.',
+    );
+
+    for (const runtime of EXECUTION_RUNTIMES) {
+      const validRuntimeEvent = cloneRequested();
+      validRuntimeEvent.data.runtime = runtime;
+      validRuntimeEvent.data.grader_spec.mode =
+        EXECUTION_RUNTIME_GRADER_MODES[runtime];
+      expect(
+        validateExecutionRequestedEvent(validRuntimeEvent).data.runtime,
+      ).toBe(runtime);
+    }
+
+    for (const badPkg of [
+      '/abs/pkg',
+      '../pkg',
+      '-exec=sh',
+      'pkg with space',
+      'a//b',
+    ]) {
       const badEntryPackage = cloneRequested();
       badEntryPackage.data.grader_spec.entry_package = badPkg;
       expect(() => validateExecutionRequestedEvent(badEntryPackage)).toThrow(
         ExecutionContractValidationError,
       );
     }
+  });
+
+  it('caps output budgets at 262144 bytes, validates execution.dlq.v1 fixture, checks forbidden test names, and reads underscore/hyphen headers', () => {
+    expect(EXECUTION_CONTRACT_LIMITS_V1.maxOutputBytes.max).toBe(262_144);
+    expect(EXECUTION_CONTRACT_LIMITS_V1.maxOutputTextBytes).toBe(262_144);
+    expect(validateExecutionDlqEvent(dlqFixture)).toEqual(dlqFixture);
+
+    const invalidDlq = structuredClone(dlqFixture) as Record<string, unknown>;
+    invalidDlq['event_type'] = 'execution.result.v1';
+    expect(() => validateExecutionDlqEvent(invalidDlq)).toThrow(
+      'event.event_type must be execution.dlq.v1.',
+    );
+
+    expect(isForbiddenLearnerTestFilename('solution_test.go')).toBe(true);
+    expect(isForbiddenLearnerTestFilename('pkg/test_solution.py')).toBe(true);
+    expect(isForbiddenLearnerTestFilename('solution.test.js')).toBe(true);
+    expect(isForbiddenLearnerTestFilename('schema.sql')).toBe(true);
+    expect(isForbiddenLearnerTestFilename('nested/seed.sql')).toBe(true);
+    expect(isForbiddenLearnerTestFilename('assertions.json')).toBe(true);
+    expect(isForbiddenLearnerTestFilename('solution.go')).toBe(false);
+    expect(isForbiddenLearnerTestFilename('query.sql')).toBe(false);
+
+    expect(
+      readExecutionKafkaHeader(
+        { event_id: 'e1', 'correlation-id': 'c1' },
+        'event_id',
+      ),
+    ).toBe('e1');
+    expect(
+      readExecutionKafkaHeader(
+        { event_id: 'e1', 'correlation-id': 'c1' },
+        'correlation_id',
+      ),
+    ).toBe('c1');
   });
 
   it('enforces exact inclusive bounds on execution limits', () => {
@@ -453,5 +521,40 @@ describe('Execution Event Contract V1', () => {
     expect(
       validateExecutionResultEvent(skippedSummary).data.test_summary,
     ).toEqual({ total: 3, passed: 1, failed: 1 });
+  });
+
+  it('supports optional execution_mode=scratchpad and stdin <= 16384 bytes while preserving graded defaults', () => {
+    const scratch = cloneRequested();
+    scratch.data.execution_mode = 'scratchpad';
+    scratch.data.stdin = 'sample-input\n';
+    scratch.data.grader_spec.test_files = [];
+
+    const validated = validateExecutionRequestedEvent(scratch);
+    expect(validated.data.execution_mode).toBe('scratchpad');
+    expect(validated.data.stdin).toBe('sample-input\n');
+    expect(validated.data.grader_spec.test_files).toEqual([]);
+
+    // stdin is forbidden in graded mode
+    const gradedWithStdin = cloneRequested();
+    gradedWithStdin.data.execution_mode = 'graded';
+    gradedWithStdin.data.stdin = 'forbidden';
+    expect(() => validateExecutionRequestedEvent(gradedWithStdin)).toThrow(
+      'event.data.stdin is only permitted when execution_mode is scratchpad.',
+    );
+
+    // stdin > 16384 UTF-8 bytes is rejected
+    const oversizedStdin = cloneRequested();
+    oversizedStdin.data.execution_mode = 'scratchpad';
+    oversizedStdin.data.stdin = 'x'.repeat(16_385);
+    expect(() => validateExecutionRequestedEvent(oversizedStdin)).toThrow(
+      'event.data.stdin must not exceed 16384 UTF-8 bytes.',
+    );
+
+    // Empty test_files still rejected in graded mode
+    const gradedEmptyTests = cloneRequested();
+    gradedEmptyTests.data.grader_spec.test_files = [];
+    expect(() => validateExecutionRequestedEvent(gradedEmptyTests)).toThrow(
+      ExecutionContractValidationError,
+    );
   });
 });

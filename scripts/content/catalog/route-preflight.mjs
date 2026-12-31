@@ -114,13 +114,13 @@ export async function executeContentRoutePreflight(
 }
 
 async function auditArticleRoutes() {
-  const [{ AppModule }, { ContentCatalogService }] = await Promise.all([
-    import('../../../dist/app.module.js'),
+  const [{ CliAppModule }, { ContentCatalogService }] = await Promise.all([
+    import('../../../dist/cli-app.module.js'),
     import(
       '../../../dist/modules/content/catalog/services/content-catalog.service.js'
     ),
   ]);
-  const application = await NestFactory.createApplicationContext(AppModule, {
+  const application = await NestFactory.createApplicationContext(CliAppModule, {
     logger: false,
   });
   try {

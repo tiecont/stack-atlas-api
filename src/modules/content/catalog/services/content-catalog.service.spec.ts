@@ -76,6 +76,9 @@ function createRepository() {
     transitionStatus: vi.fn(),
     listContent: vi.fn(),
     listRevisions: vi.fn(),
+    getContentMetrics: vi.fn(),
+    resolveRedirectBySlug: vi.fn(),
+    upsertGitCheckpoints: vi.fn().mockResolvedValue(0),
   } satisfies Pick<
     ContentCatalogRepository,
     | 'createArticle'
@@ -97,6 +100,9 @@ function createRepository() {
     | 'transitionStatus'
     | 'listContent'
     | 'listRevisions'
+    | 'getContentMetrics'
+    | 'resolveRedirectBySlug'
+    | 'upsertGitCheckpoints'
   >;
 }
 

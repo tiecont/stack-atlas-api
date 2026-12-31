@@ -17,6 +17,8 @@ const DURATION_BUCKETS_SECONDS = [
 
 const MAX_HTTP_SERIES = 2_000;
 
+const OUTBOX_STATS_CACHE_TTL_MS = 5_000;
+
 interface HistogramSeries {
   bucketCounts: number[];
   sumSeconds: number;
@@ -26,6 +28,14 @@ interface HistogramSeries {
 interface OutboxStatsRow {
   backlog_count?: unknown;
   publish_failures_total?: unknown;
+  oldest_age_seconds?: unknown;
+}
+
+interface CachedOutboxStats {
+  expiresAtMs: number;
+  backlogCount: number;
+  publishFailuresTotal: number;
+  oldestAgeSeconds: number;
 }
 
 /** Collects in-process HTTP/domain telemetry and renders Prometheus text format. */
@@ -39,6 +49,18 @@ export class MetricsService {
   private readonly resultConsumerFailures = new Map<string, number>();
   private readonly adminMutations = new Map<string, number>();
   private inMemoryOutboxPublishFailures = 0;
+  private auditWriteFailures = 0;
+  private rateLimitRedisFallbacks = 0;
+  private sseActiveStreams = 0;
+  private sseRedisFanoutFailures = 0;
+  private domainOutboxDeadLetters = 0;
+  private cachedOutboxStats: CachedOutboxStats | null = null;
+  private cachedV3OutboxStats: {
+    expiresAtMs: number;
+    domainBacklog: number;
+    domainDeadLetters: number;
+    emailBacklog: number;
+  } | null = null;
 
   constructor(
     @Optional()
@@ -124,13 +146,47 @@ export class MetricsService {
     incrementMap(this.adminMutations, labelKey({ action, outcome }));
   }
 
+  recordAuditWriteFailure(): void {
+    this.auditWriteFailures += 1;
+  }
+
+  recordRateLimitFallback(): void {
+    this.rateLimitRedisFallbacks += 1;
+  }
+
+  incrementSseActiveStreams(): void {
+    this.sseActiveStreams += 1;
+  }
+
+  decrementSseActiveStreams(): void {
+    this.sseActiveStreams = Math.max(0, this.sseActiveStreams - 1);
+  }
+
+  recordSseRedisFanoutFailure(): void {
+    this.sseRedisFanoutFailures += 1;
+  }
+
+  recordDomainOutboxDeadLetter(): void {
+    this.domainOutboxDeadLetters += 1;
+  }
+
   async renderPrometheus(): Promise<string> {
-    const outboxStats = await this.queryOutboxStats();
+    const [outboxStats, v3OutboxStats] = await Promise.all([
+      this.queryOutboxStats(),
+      this.queryV3OutboxStats(),
+    ]);
     const outboxBacklog = outboxStats?.backlogCount ?? 0;
+    const outboxOldestAgeSeconds = outboxStats?.oldestAgeSeconds ?? 0;
     const outboxPublishFailures = Math.max(
       outboxStats?.publishFailuresTotal ?? 0,
       this.inMemoryOutboxPublishFailures,
     );
+    const domainOutboxBacklog = v3OutboxStats?.domainBacklog ?? 0;
+    const domainOutboxDeadLetterTotal = Math.max(
+      v3OutboxStats?.domainDeadLetters ?? 0,
+      this.domainOutboxDeadLetters,
+    );
+    const emailOutboxBacklog = v3OutboxStats?.emailBacklog ?? 0;
 
     const lines: string[] = [
       '# HELP http_requests_total Total number of HTTP requests handled by the API.',
@@ -157,9 +213,18 @@ export class MetricsService {
       '# HELP execution_outbox_backlog Current number of unpublished execution outbox events.',
       '# TYPE execution_outbox_backlog gauge',
       `execution_outbox_backlog ${outboxBacklog}`,
+      '# HELP execution_outbox_oldest_age_seconds Age in seconds of the oldest unpublished execution outbox event.',
+      '# TYPE execution_outbox_oldest_age_seconds gauge',
+      `execution_outbox_oldest_age_seconds ${Number(outboxOldestAgeSeconds.toFixed(3))}`,
       '# HELP execution_outbox_publish_failures_total Total recorded execution outbox publish failure attempts.',
       '# TYPE execution_outbox_publish_failures_total counter',
       `execution_outbox_publish_failures_total ${outboxPublishFailures}`,
+      '# HELP audit_write_failures_total Total failed immutable audit event writes.',
+      '# TYPE audit_write_failures_total counter',
+      `audit_write_failures_total ${this.auditWriteFailures}`,
+      '# HELP rate_limit_redis_fallbacks_total Total Redis rate-limit failures falling back to local memory.',
+      '# TYPE rate_limit_redis_fallbacks_total counter',
+      `rate_limit_redis_fallbacks_total ${this.rateLimitRedisFallbacks}`,
       '# HELP execution_result_consumer_failures_total Total execution result consumer failures by classification.',
       '# TYPE execution_result_consumer_failures_total counter',
       ...renderCounterLines(
@@ -172,6 +237,21 @@ export class MetricsService {
         'admin_content_mutations_total',
         this.adminMutations,
       ),
+      '# HELP domain_outbox_backlog Current number of undispatched domain outbox events.',
+      '# TYPE domain_outbox_backlog gauge',
+      `domain_outbox_backlog ${domainOutboxBacklog}`,
+      '# HELP domain_outbox_dead_letter_total Total dead-lettered domain outbox events.',
+      '# TYPE domain_outbox_dead_letter_total counter',
+      `domain_outbox_dead_letter_total ${domainOutboxDeadLetterTotal}`,
+      '# HELP email_outbox_backlog Current number of pending email outbox jobs.',
+      '# TYPE email_outbox_backlog gauge',
+      `email_outbox_backlog ${emailOutboxBacklog}`,
+      '# HELP sse_active_streams Current number of active SSE client streams on this API pod.',
+      '# TYPE sse_active_streams gauge',
+      `sse_active_streams ${this.sseActiveStreams}`,
+      '# HELP sse_redis_fanout_failures_total Total Redis Pub/Sub SSE fan-out or slot failures.',
+      '# TYPE sse_redis_fanout_failures_total counter',
+      `sse_redis_fanout_failures_total ${this.sseRedisFanoutFailures}`,
     ];
 
     return `${lines.join('\n')}\n`;
@@ -207,38 +287,104 @@ export class MetricsService {
   private async queryOutboxStats(): Promise<{
     backlogCount: number;
     publishFailuresTotal: number;
+    oldestAgeSeconds: number;
   } | null> {
     if (!this.database) {
       return null;
+    }
+
+    const nowMs = Date.now();
+    if (this.cachedOutboxStats && this.cachedOutboxStats.expiresAtMs > nowMs) {
+      return {
+        backlogCount: this.cachedOutboxStats.backlogCount,
+        publishFailuresTotal: this.cachedOutboxStats.publishFailuresTotal,
+        oldestAgeSeconds: this.cachedOutboxStats.oldestAgeSeconds,
+      };
     }
 
     try {
       const result = await this.database.query<OutboxStatsRow>(
         `SELECT
            COUNT(*) FILTER (WHERE published_at IS NULL)::int AS backlog_count,
-           COALESCE(
-             SUM(
-               CASE
-                 WHEN published_at IS NOT NULL THEN GREATEST(attempts - 1, 0)
-                 ELSE attempts
-               END
-             ),
-             0
-           )::int AS publish_failures_total
-         FROM stack_atlas.outbox_events`,
+           COALESCE(EXTRACT(EPOCH FROM (now() - MIN(created_at))), 0)::double precision AS oldest_age_seconds
+         FROM stack_atlas.outbox_events
+         WHERE published_at IS NULL`,
       );
       const row = result.rows[0];
       if (!row) {
         return null;
       }
       const backlogCount = toNonNegativeInteger(row.backlog_count);
-      const publishFailuresTotal = toNonNegativeInteger(
-        row.publish_failures_total,
-      );
-      if (backlogCount === null || publishFailuresTotal === null) {
+      const publishFailuresTotal =
+        row.publish_failures_total !== undefined
+          ? (toNonNegativeInteger(row.publish_failures_total) ?? 0)
+          : this.inMemoryOutboxPublishFailures;
+      const rawAge = Number(row.oldest_age_seconds ?? 0);
+      const oldestAgeSeconds =
+        Number.isFinite(rawAge) && rawAge >= 0 ? rawAge : 0;
+      if (backlogCount === null) {
         return null;
       }
-      return { backlogCount, publishFailuresTotal };
+      this.cachedOutboxStats = {
+        expiresAtMs: nowMs + OUTBOX_STATS_CACHE_TTL_MS,
+        backlogCount,
+        publishFailuresTotal,
+        oldestAgeSeconds,
+      };
+      return { backlogCount, publishFailuresTotal, oldestAgeSeconds };
+    } catch {
+      return null;
+    }
+  }
+
+  private async queryV3OutboxStats(): Promise<{
+    domainBacklog: number;
+    domainDeadLetters: number;
+    emailBacklog: number;
+  } | null> {
+    if (!this.database) return null;
+    const nowMs = Date.now();
+    if (
+      this.cachedV3OutboxStats &&
+      this.cachedV3OutboxStats.expiresAtMs > nowMs
+    ) {
+      return {
+        domainBacklog: this.cachedV3OutboxStats.domainBacklog,
+        domainDeadLetters: this.cachedV3OutboxStats.domainDeadLetters,
+        emailBacklog: this.cachedV3OutboxStats.emailBacklog,
+      };
+    }
+
+    try {
+      const result = await this.database.transaction(async (client) => {
+        await client.query(`SELECT set_config('app.rls_bypass', 'on', true)`);
+        return client.query<{
+          domain_backlog?: unknown;
+          domain_dead_letters?: unknown;
+          email_backlog?: unknown;
+        }>(
+          `SELECT
+             (SELECT COUNT(*)::int FROM stack_atlas.domain_events_outbox
+              WHERE dispatched_at IS NULL AND dead_lettered_at IS NULL) AS domain_backlog,
+             (SELECT COUNT(*)::int FROM stack_atlas.domain_events_outbox
+              WHERE dead_lettered_at IS NOT NULL) AS domain_dead_letters,
+             (SELECT COUNT(*)::int FROM stack_atlas.email_outbox
+              WHERE status = 'PENDING') AS email_backlog`,
+        );
+      });
+      const row = result.rows[0];
+      if (!row) return null;
+      const domainBacklog = toNonNegativeInteger(row.domain_backlog) ?? 0;
+      const domainDeadLetters =
+        toNonNegativeInteger(row.domain_dead_letters) ?? 0;
+      const emailBacklog = toNonNegativeInteger(row.email_backlog) ?? 0;
+      this.cachedV3OutboxStats = {
+        expiresAtMs: nowMs + OUTBOX_STATS_CACHE_TTL_MS,
+        domainBacklog,
+        domainDeadLetters,
+        emailBacklog,
+      };
+      return { domainBacklog, domainDeadLetters, emailBacklog };
     } catch {
       return null;
     }

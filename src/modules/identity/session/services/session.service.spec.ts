@@ -22,7 +22,11 @@ function createService() {
     }
     return { rows: [] };
   });
-  const pool = { query } as unknown as Pool;
+  const release = vi.fn();
+  const pool = {
+    query,
+    connect: vi.fn().mockResolvedValue({ query, release }),
+  } as unknown as Pool;
   const sessions = new SessionRepository(new DatabaseService(pool));
   const config = new ConfigService({
     application: { session: { ttlSeconds: 604_800 } },
@@ -74,9 +78,16 @@ describe('SessionService', () => {
     );
 
     expect(query).toHaveBeenCalledWith(
-      expect.stringContaining('SET revoked_at = now()'),
+      expect.stringContaining('UPDATE stack_atlas.sessions'),
       [activeSessionRow.session_id, activeSessionRow.account_id],
     );
-    expect(query.mock.calls[0]?.[0]).toContain('revoked_at IS NULL');
+    expect(
+      query.mock.calls.some(
+        (call) =>
+          typeof call[0] === 'string' &&
+          call[0].includes('UPDATE stack_atlas.sessions') &&
+          call[0].includes('revoked_at IS NULL'),
+      ),
+    ).toBe(true);
   });
 });

@@ -130,6 +130,7 @@ describe('Git content source parser', () => {
         'callout',
         'table',
         'image',
+        'diagram',
         'divider',
         'related_content',
       ]),
@@ -139,6 +140,9 @@ describe('Git content source parser', () => {
     });
     expect(blocks.find((block) => block.type === 'image')).toMatchObject({
       props: { src: '/images/diagram.png', alt: 'Architecture diagram' },
+    });
+    expect(blocks.find((block) => block.type === 'diagram')).toMatchObject({
+      props: { format: 'svg', alt: 'Architecture diagram' },
     });
     expect(blocks.find((block) => block.type === 'code')).toMatchObject({
       props: { language: 'ts', code: 'const ready = true;' },
@@ -152,7 +156,7 @@ describe('Git content source parser', () => {
         ],
       },
     });
-    expect(source?.warnings.map((warning) => warning.code)).toContain(
+    expect(source?.warnings.map((warning) => warning.code)).not.toContain(
       'svg_diagram_preserved_as_code',
     );
   });

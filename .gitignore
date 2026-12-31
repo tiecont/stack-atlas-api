@@ -1,5 +1,6 @@
 node_modules/
 dist/
+*-reports/
 content-import-reports/
 content-route-preflight-reports/
 coverage/

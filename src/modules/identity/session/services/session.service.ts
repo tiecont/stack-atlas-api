@@ -8,7 +8,11 @@ import {
   hashSessionToken,
   isSessionToken,
 } from '../helpers/session-token';
-import type { ActiveSession, CreatedSession } from '../types/session.types';
+import type {
+  ActiveSession,
+  CreatedSession,
+  SessionClientMetadata,
+} from '../types/session.types';
 
 /** Owns session credentials and lifecycle policy. */
 @Injectable()
@@ -22,15 +26,26 @@ export class SessionService {
     this.ttlSeconds = getApplicationConfig(configService).session.ttlSeconds;
   }
 
-  async create(accountId: string): Promise<CreatedSession> {
+  async create(
+    accountId: string,
+    clientMeta?: SessionClientMetadata,
+  ): Promise<CreatedSession> {
     const token = createSessionToken();
     const sessionId = randomUUID();
-    const expiresAt = await this.sessions.create(
-      sessionId,
-      accountId,
-      hashSessionToken(token),
-      this.ttlSeconds,
-    );
+    const expiresAt = clientMeta
+      ? await this.sessions.create(
+          sessionId,
+          accountId,
+          hashSessionToken(token),
+          this.ttlSeconds,
+          clientMeta,
+        )
+      : await this.sessions.create(
+          sessionId,
+          accountId,
+          hashSessionToken(token),
+          this.ttlSeconds,
+        );
     return { sessionId, accountId, token, expiresAt };
   }
 
@@ -41,5 +56,9 @@ export class SessionService {
 
   revoke(sessionId: string, accountId: string): Promise<void> {
     return this.sessions.revoke(sessionId, accountId);
+  }
+
+  revokeAll(accountId: string): Promise<number> {
+    return this.sessions.revokeAllForAccount(accountId);
   }
 }

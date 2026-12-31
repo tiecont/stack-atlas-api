@@ -35,7 +35,7 @@ FROM node:22-alpine AS production
 ARG APP_UID=1001
 ARG APP_GID=1001
 
-RUN apk add --no-cache git \
+RUN apk add --no-cache tini \
   && addgroup --system --gid "${APP_GID}" app \
   && adduser --system --disabled-password --uid "${APP_UID}" --ingroup app app
 
@@ -60,4 +60,5 @@ EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
 
+ENTRYPOINT ["/sbin/tini", "--"]
 CMD ["node", "dist/main.js"]

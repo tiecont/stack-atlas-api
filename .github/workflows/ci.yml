@@ -22,6 +22,7 @@ jobs:
   ci:
     name: Build, lint, test, and verify migrations
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16-alpine
@@ -69,6 +70,11 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Export and validate OpenAPI 1.0.0 contract
+        run: |
+          npm run openapi:export -- --out /tmp/stack-atlas-openapi.json
+          node -e "const doc = JSON.parse(require('fs').readFileSync('/tmp/stack-atlas-openapi.json','utf8')); if (doc.info?.version !== '1.0.0') throw new Error('Expected OpenAPI version 1.0.0, got ' + doc.info?.version); console.log('OpenAPI verified:', doc.info.version, 'paths:', Object.keys(doc.paths ?? {}).length);"
+
       - name: Check feature migration timestamps
         run: npm run migration:check-timestamps
 
@@ -102,6 +108,7 @@ jobs:
   docker-build:
     name: Validate production Docker image
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: ci
     if: github.event_name == 'pull_request'
     steps:
@@ -133,6 +140,7 @@ jobs:
   docker-publish:
     name: Build and publish Docker image
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: ci
     permissions:
       contents: read

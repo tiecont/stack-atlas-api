@@ -5,6 +5,7 @@ import {
   type OnModuleInit,
 } from '@nestjs/common';
 import { DatabaseModule } from '../../database/database.module';
+import { MetricsAuthGuard } from './metrics-auth.guard';
 import { MetricsController } from './metrics.controller';
 import { MetricsService } from './metrics.service';
 import {
@@ -25,6 +26,7 @@ import {
   controllers: [MetricsController],
   providers: [
     MetricsService,
+    MetricsAuthGuard,
     { provide: LOG_WRITER, useValue: DEFAULT_LOG_WRITER },
     StructuredLoggerService,
   ],

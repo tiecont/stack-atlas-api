@@ -39,7 +39,7 @@ function setRichTextChildren(
 }
 
 describe('Content Document V1 contract', () => {
-  it('accepts the canonical JSON fixture with all eight versioned block types', () => {
+  it('accepts the canonical JSON fixture with all nine versioned block types including diagram', () => {
     const validated = validateContentDocument(fixture);
 
     expect(validated).toEqual(fixture);
@@ -52,12 +52,51 @@ describe('Content Document V1 contract', () => {
       'table',
       'divider',
       'related_content',
+      'diagram',
     ]);
     expect(validated.blocks[1]).toMatchObject({
       id: 'heading-overview',
       type: 'heading',
       props: { anchor: 'overview' },
     });
+    expect(validated.blocks[8]).toMatchObject({
+      id: 'inline-architecture-svg',
+      type: 'diagram',
+      props: {
+        format: 'svg',
+        alt: 'Control plane topology diagram',
+        caption: 'Inline architecture SVG',
+      },
+    });
+  });
+
+  it('enforces strict AST allowlisting on diagram SVG blocks', () => {
+    const unsafeSvgs = [
+      '<svg><script>alert(1)</script></svg>',
+      '<svg><foreignObject><div>xss</div></foreignObject></svg>',
+      '<svg><a href="https://evil.example"><rect/></a></svg>',
+      '<svg><image href="https://evil.example/img.png"/></svg>',
+      '<svg onload="alert(1)"><rect/></svg>',
+      '<svg><rect style="fill:url(https://evil.example/a)"/></svg>',
+      '<svg><rect style="width:expression(alert(1))"/></svg>',
+      '<svg><path href="https://evil.example/ref"/></svg>',
+      '<svg><path xlink:href="javascript:alert(1)"/></svg>',
+      '<div>not svg</div>',
+    ];
+    for (const svg of unsafeSvgs) {
+      const doc = cloneFixture();
+      doc.blocks[8]!.props['svg'] = svg;
+      expect(() => validateContentDocument(doc)).toThrow(
+        ContentDocumentValidationError,
+      );
+    }
+
+    const safeInternalRef = cloneFixture();
+    safeInternalRef.blocks[8]!.props['svg'] =
+      '<svg viewBox="0 0 100 100"><defs><linearGradient id="g"><stop offset="0%"/></linearGradient></defs><rect fill="url(#g)"/><text>Safe</text></svg>';
+    expect(validateContentDocument(safeInternalRef).blocks[8]?.type).toBe(
+      'diagram',
+    );
   });
 
   it('preserves lowercase Unicode heading anchors from existing article URLs', () => {
