@@ -21,7 +21,8 @@ type ContentImportCatalog = Pick<
   | 'createPublishedGitImportArticle'
   | 'findGitContentCatalogImportState'
   | 'storeGitContentCatalogSnapshot'
->;
+> &
+  Partial<Pick<ContentCatalogService, 'storeGitCheckpoints'>>;
 
 interface PlannedArticle {
   article: GitContentSourceArticle;
@@ -240,6 +241,20 @@ export class GitContentImportService {
                 snapshot.catalog,
                 principal,
               );
+              const gitCheckpoints = snapshot.articles
+                .filter(
+                  (a) => a.sourceStatus === 'published' && a.checkpoint != null,
+                )
+                .map((a) => a.checkpoint!);
+              if (
+                gitCheckpoints.length > 0 &&
+                this.catalog.storeGitCheckpoints
+              ) {
+                await this.catalog.storeGitCheckpoints(
+                  gitCheckpoints,
+                  principal,
+                );
+              }
               catalogSnapshot.status = 'imported';
             } catch (error) {
               catalogSnapshot.status = 'failed';

@@ -4,9 +4,22 @@ import {
   type LoggerService,
   Optional,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import {
+  getApplicationConfig,
+  type LogLevelSetting,
+} from '../../config/application-config';
 import { getRequestContext } from '../http/request-context';
 import { MetricsService } from './metrics.service';
 import { redactSensitiveData, redactString } from './redaction';
+
+const LOG_LEVEL_WEIGHT: Readonly<Record<LogLevelSetting, number>> = {
+  verbose: 0,
+  debug: 1,
+  info: 2,
+  warn: 3,
+  error: 4,
+};
 
 export type StructuredLogLevel =
   'info' | 'warn' | 'error' | 'debug' | 'verbose';
@@ -44,6 +57,7 @@ export const DEFAULT_LOG_WRITER: LogWriter = (level, line) => {
 @Injectable()
 export class StructuredLoggerService implements LoggerService {
   private readonly writer: LogWriter;
+  private readonly minLevelWeight: number;
 
   constructor(
     @Optional()
@@ -52,8 +66,12 @@ export class StructuredLoggerService implements LoggerService {
     @Optional()
     @Inject(LOG_WRITER)
     writer?: LogWriter,
+    @Optional()
+    configService?: ConfigService,
   ) {
     this.writer = writer ?? DEFAULT_LOG_WRITER;
+    const configuredLevel = resolveConfiguredLogLevel(configService);
+    this.minLevelWeight = LOG_LEVEL_WEIGHT[configuredLevel];
   }
 
   log(message: unknown, context?: string): void {
@@ -212,6 +230,9 @@ export class StructuredLoggerService implements LoggerService {
     level: StructuredLogLevel,
     record: Record<string, unknown>,
   ): void {
+    if (LOG_LEVEL_WEIGHT[level] < this.minLevelWeight) {
+      return;
+    }
     const payload = redactSensitiveData({
       timestamp: new Date().toISOString(),
       level,
@@ -219,6 +240,31 @@ export class StructuredLoggerService implements LoggerService {
     });
     this.writer(level, JSON.stringify(payload));
   }
+}
+
+function resolveConfiguredLogLevel(
+  configService?: ConfigService,
+): LogLevelSetting {
+  if (configService) {
+    try {
+      const configured =
+        getApplicationConfig(configService).observability?.logLevel;
+      if (configured) return configured;
+    } catch {
+      // Fallback to env when ConfigService is a minimal mock in unit tests.
+    }
+  }
+  const raw = process.env['LOG_LEVEL']?.trim().toLowerCase();
+  if (
+    raw === 'debug' ||
+    raw === 'verbose' ||
+    raw === 'info' ||
+    raw === 'warn' ||
+    raw === 'error'
+  ) {
+    return raw;
+  }
+  return 'info';
 }
 
 function tryParseStructuredPayload(

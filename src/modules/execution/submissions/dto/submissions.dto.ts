@@ -18,8 +18,10 @@ import {
 import {
   EXECUTION_CONTRACT_LIMITS_V1,
   EXECUTION_GRADER_MODES,
+  EXECUTION_MODES,
   EXECUTION_RUNTIMES,
   type ExecutionGraderModeV1,
+  type ExecutionModeV1,
   type ExecutionRuntimeV1,
   type ExecutionTestSummaryV1,
 } from '../../contracts/execution-contract-v1';
@@ -154,17 +156,68 @@ export class CreateSubmissionDto {
   @Type(() => SubmissionFileDto)
   sourceFiles!: SubmissionFileDto[];
 
-  @ApiProperty({ type: SubmissionGraderSpecDto })
+  @ApiPropertyOptional({ type: SubmissionGraderSpecDto })
+  @IsOptional()
   @IsObject()
   @ValidateNested()
   @Type(() => SubmissionGraderSpecDto)
-  graderSpec!: SubmissionGraderSpecDto;
+  graderSpec?: SubmissionGraderSpecDto;
 
-  @ApiProperty({ type: SubmissionLimitsDto })
+  @ApiPropertyOptional({ type: SubmissionLimitsDto })
+  @IsOptional()
   @IsObject()
   @ValidateNested()
   @Type(() => SubmissionLimitsDto)
-  limits!: SubmissionLimitsDto;
+  limits?: SubmissionLimitsDto;
+}
+
+export class RunPlaygroundDto {
+  @ApiProperty({ enum: EXECUTION_RUNTIMES, example: 'go' })
+  @IsIn(EXECUTION_RUNTIMES)
+  runtime!: ExecutionRuntimeV1;
+
+  @ApiProperty({
+    type: [SubmissionFileDto],
+    minItems: EXECUTION_CONTRACT_LIMITS_V1.minFilesPerBucket,
+    maxItems: EXECUTION_CONTRACT_LIMITS_V1.maxFilesPerBucket,
+  })
+  @IsArray()
+  @ArrayMinSize(EXECUTION_CONTRACT_LIMITS_V1.minFilesPerBucket)
+  @ArrayMaxSize(EXECUTION_CONTRACT_LIMITS_V1.maxFilesPerBucket)
+  @ValidateNested({ each: true })
+  @Type(() => SubmissionFileDto)
+  sourceFiles!: SubmissionFileDto[];
+
+  @ApiPropertyOptional({
+    maxLength: EXECUTION_CONTRACT_LIMITS_V1.maxStdinBytes,
+    description: 'Optional stdin input (<= 16384 UTF-8 bytes)',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(EXECUTION_CONTRACT_LIMITS_V1.maxStdinBytes)
+  stdin?: string;
+
+  @ApiPropertyOptional({
+    maxLength: EXECUTION_CONTRACT_LIMITS_V1.maxExerciseIdLength,
+    description:
+      'Optional catalog exercise ID (for SQL scratchpad runs, injects only the visible schema.sql server-side)',
+  })
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(EXECUTION_CONTRACT_LIMITS_V1.maxExerciseIdLength)
+  exerciseId?: string;
+
+  @ApiPropertyOptional({
+    maxLength: EXECUTION_CONTRACT_LIMITS_V1.maxExerciseVersionLength,
+    description:
+      'Optional exercise version hint accepted for client backwards compatibility',
+  })
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(EXECUTION_CONTRACT_LIMITS_V1.maxExerciseVersionLength)
+  exerciseVersion?: string;
 }
 
 export class ListSubmissionsQueryDto {
@@ -188,6 +241,20 @@ export class ListSubmissionsQueryDto {
   @IsOptional()
   @IsIn(SUBMISSION_STATUSES)
   status?: SubmissionStatus;
+
+  @ApiPropertyOptional({
+    maxLength: EXECUTION_CONTRACT_LIMITS_V1.maxExerciseIdLength,
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(EXECUTION_CONTRACT_LIMITS_V1.maxExerciseIdLength)
+  exerciseId?: string;
+
+  @ApiPropertyOptional({ maxLength: 512 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  cursor?: string;
 }
 
 export class SubmissionTestSummaryResponseDto {
@@ -218,6 +285,9 @@ export class SubmissionSummaryResponseDto {
 
   @ApiProperty({ enum: EXECUTION_RUNTIMES })
   runtime!: ExecutionRuntimeV1;
+
+  @ApiPropertyOptional({ enum: EXECUTION_MODES, default: 'graded' })
+  executionMode?: ExecutionModeV1;
 
   @ApiProperty({ enum: SUBMISSION_STATUSES })
   status!: SubmissionStatus;
@@ -254,9 +324,6 @@ export class SubmissionResponseDto extends SubmissionSummaryResponseDto {
   @ApiProperty({ type: [SubmissionFileDto] })
   sourceFiles!: SubmissionFileDto[];
 
-  @ApiProperty({ type: SubmissionGraderSpecDto })
-  graderSpec!: SubmissionGraderSpecDto;
-
   @ApiProperty({ type: SubmissionLimitsDto })
   limits!: SubmissionLimitsDto;
 
@@ -276,4 +343,7 @@ export class SubmissionListResponseDto {
 
   @ApiProperty({ minimum: 0, maximum: MAX_LIST_OFFSET })
   offset!: number;
+
+  @ApiPropertyOptional({ nullable: true, type: 'string' })
+  nextCursor?: string | null;
 }

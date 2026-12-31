@@ -18,6 +18,8 @@ import type {
   ContentStatus,
   ContentArticleRoutePreflightReport,
   ContentCatalogRedirectV1,
+  ContentMetricsSummary,
+  ContentRevisionDiff,
 } from '../types/content-catalog.types';
 import {
   CONTENT_STATUS,
@@ -69,12 +71,15 @@ type ContentCatalogStore = Pick<
   | 'searchPublishedContent'
   | 'findGitContentCatalogImportState'
   | 'storeGitContentCatalogSnapshot'
+  | 'upsertGitCheckpoints'
   | 'findPublicContentCatalog'
   | 'findLifecycle'
   | 'transitionStatus'
   | 'listContent'
   | 'listRevisions'
   | 'listArticleRoutePreflightRows'
+  | 'getContentMetrics'
+  | 'resolveRedirectBySlug'
 >;
 
 type PlatformAuthorization = Pick<
@@ -91,7 +96,11 @@ const ALLOWED_TRANSITIONS: Readonly<
     CONTENT_STATUS.PUBLISHED,
     CONTENT_STATUS.ARCHIVED,
   ],
-  PUBLISHED: [CONTENT_STATUS.DRAFT, CONTENT_STATUS.ARCHIVED],
+  PUBLISHED: [
+    CONTENT_STATUS.DRAFT,
+    CONTENT_STATUS.PUBLISHED,
+    CONTENT_STATUS.ARCHIVED,
+  ],
   ARCHIVED: [CONTENT_STATUS.DRAFT],
 };
 
@@ -179,6 +188,28 @@ export class ContentCatalogService {
       actorAccountId: principal.accountId,
     });
     return checksumSha256;
+  }
+
+  async storeGitCheckpoints(
+    checkpoints: ReadonlyArray<{
+      articleSlug: string;
+      title: string;
+      passingScore: number;
+      questions: unknown[];
+    }>,
+    principal: AuthenticatedPrincipal,
+  ): Promise<number> {
+    if (checkpoints.length === 0) return 0;
+    await this.requirePermissions(principal, [
+      PLATFORM_PERMISSION.CONTENT_CREATE,
+      PLATFORM_PERMISSION.CONTENT_UPDATE,
+      PLATFORM_PERMISSION.CONTENT_PUBLISH,
+    ]);
+    if (!this.repository.upsertGitCheckpoints) return 0;
+    return this.repository.upsertGitCheckpoints(
+      checkpoints,
+      principal.accountId,
+    );
   }
 
   authorizeGitContentImport(
@@ -363,6 +394,7 @@ export class ContentCatalogService {
 
   async searchPublishedContent(
     query: unknown,
+    orgId?: string,
   ): Promise<PublishedContentRecord[]> {
     if (query === undefined) return [];
     if (
@@ -373,10 +405,16 @@ export class ContentCatalogService {
     }
     const normalizedQuery = query.trim();
     if (!normalizedQuery) return [];
-    const candidates = await this.repository.searchPublishedContent(
-      normalizedQuery,
-      MAX_PUBLIC_SEARCH_CANDIDATES,
-    );
+    const candidates = orgId
+      ? await this.repository.searchPublishedContent(
+          normalizedQuery,
+          MAX_PUBLIC_SEARCH_CANDIDATES,
+          orgId,
+        )
+      : await this.repository.searchPublishedContent(
+          normalizedQuery,
+          MAX_PUBLIC_SEARCH_CANDIDATES,
+        );
     return candidates
       .filter((candidate) => isCanonicalArticleSlug(candidate.slug))
       .slice(0, MAX_PUBLIC_SEARCH_RESULTS);
@@ -493,7 +531,12 @@ export class ContentCatalogService {
   }
 
   async listContent(
-    input: { limit: number; cursor?: string; status?: ContentStatus },
+    input: {
+      limit: number;
+      cursor?: string;
+      status?: ContentStatus;
+      q?: string;
+    },
     principal: AuthenticatedPrincipal,
   ): Promise<{ items: ContentLifecycleRecord[]; nextCursor: string | null }> {
     await this.requirePermission(principal, PLATFORM_PERMISSION.CONTENT_READ);
@@ -501,6 +544,7 @@ export class ContentCatalogService {
     const page = await this.repository.listContent({
       limit: input.limit,
       ...(input.status ? { status: input.status } : {}),
+      ...(input.q ? { q: input.q } : {}),
       ...(before ? { before } : {}),
     });
     return {
@@ -509,6 +553,116 @@ export class ContentCatalogService {
         ? encodeContentListCursor(page.nextCursor)
         : null,
     };
+  }
+
+  async getContentMetrics(
+    principal: AuthenticatedPrincipal,
+  ): Promise<ContentMetricsSummary> {
+    await this.requirePermission(principal, PLATFORM_PERMISSION.CONTENT_READ);
+    return this.repository.getContentMetrics();
+  }
+
+  async diffRevisions(
+    contentId: string,
+    fromRevisionId: string,
+    toRevisionId: string,
+    principal: AuthenticatedPrincipal,
+  ): Promise<ContentRevisionDiff> {
+    await this.requirePermission(principal, PLATFORM_PERMISSION.CONTENT_READ);
+    const [fromRevision, toRevision] = await Promise.all([
+      this.repository.findRevision(contentId, fromRevisionId),
+      this.repository.findRevision(contentId, toRevisionId),
+    ]);
+    if (!fromRevision || !toRevision) {
+      throw new ContentRevisionNotFoundError();
+    }
+
+    const fromBlocks = new Map(
+      fromRevision.document.blocks.map((block) => [block.id, block]),
+    );
+    const toBlocks = new Map(
+      toRevision.document.blocks.map((block) => [block.id, block]),
+    );
+    const added: ContentRevisionDiff['blocks']['added'] = [];
+    const removed: ContentRevisionDiff['blocks']['removed'] = [];
+    const modified: ContentRevisionDiff['blocks']['modified'] = [];
+    const changes: ContentRevisionDiff['changes'] = [];
+    let unchangedCount = 0;
+
+    for (const [id, after] of toBlocks.entries()) {
+      const before = fromBlocks.get(id);
+      if (!before) {
+        added.push({ id, type: after.type, after });
+        changes.push({
+          blockId: id,
+          kind: 'added',
+          afterType: after.type,
+          after,
+        });
+      } else if (checksumContent(before) !== checksumContent(after)) {
+        modified.push({ id, type: after.type, before, after });
+        changes.push({
+          blockId: id,
+          kind: 'modified',
+          beforeType: before.type,
+          afterType: after.type,
+          before,
+          after,
+        });
+      } else {
+        unchangedCount += 1;
+        changes.push({
+          blockId: id,
+          kind: 'unchanged',
+          beforeType: before.type,
+          afterType: after.type,
+        });
+      }
+    }
+    for (const [id, before] of fromBlocks.entries()) {
+      if (!toBlocks.has(id)) {
+        removed.push({ id, type: before.type, before });
+        changes.push({
+          blockId: id,
+          kind: 'removed',
+          beforeType: before.type,
+          before,
+        });
+      }
+    }
+
+    return {
+      contentId,
+      fromRevisionId: fromRevision.revisionId,
+      fromRevisionNumber: fromRevision.revisionNumber,
+      toRevisionId: toRevision.revisionId,
+      toRevisionNumber: toRevision.revisionNumber,
+      titleChanged: fromRevision.document.title !== toRevision.document.title,
+      descriptionChanged:
+        fromRevision.document.description !== toRevision.document.description,
+      title: {
+        from: fromRevision.document.title,
+        to: toRevision.document.title,
+      },
+      description: {
+        from: fromRevision.document.description,
+        to: toRevision.document.description,
+      },
+      changes,
+      blocks: { added, removed, modified, unchangedCount },
+    };
+  }
+
+  async resolveRedirect(slug: unknown): Promise<{ targetSlug: string | null }> {
+    if (
+      typeof slug !== 'string' ||
+      slug.trim().length === 0 ||
+      slug.length > 512
+    ) {
+      return { targetSlug: null };
+    }
+    const targetSlug = await this.repository.resolveRedirectBySlug(slug);
+    return { targetSlug };
   }
 
   async getContent(
@@ -555,10 +709,14 @@ export class ContentCatalogService {
     return revision;
   }
 
-  findPublishedBySlug(slug: string): Promise<PublishedContentRecord | null> {
-    return this.repository.findPublishedBySlug(
-      assertCanonicalArticleSlug(slug),
-    );
+  findPublishedBySlug(
+    slug: string,
+    orgId?: string,
+  ): Promise<PublishedContentRecord | null> {
+    const canonical = assertCanonicalArticleSlug(slug);
+    return orgId
+      ? this.repository.findPublishedBySlug(canonical, orgId)
+      : this.repository.findPublishedBySlug(canonical);
   }
 
   async preflightArticleRoutes(): Promise<ContentArticleRoutePreflightReport> {

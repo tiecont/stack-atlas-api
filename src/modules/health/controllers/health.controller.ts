@@ -27,8 +27,8 @@ export class HealthController {
     },
   })
   /** Reports process liveness without querying downstream dependencies. */
-  live(): { status: 'ok' } {
-    return { status: 'ok' };
+  live(): ReturnType<HealthService['getLiveness']> {
+    return this.healthService.getLiveness();
   }
 
   @Get('ready')

@@ -17,6 +17,8 @@ import {
   validateContentKey,
 } from '../types/content-document';
 import type {
+  GitContentCheckpointQuestion,
+  GitContentCheckpointRecord,
   GitContentImportIssue,
   GitContentPathRecord,
   GitContentRelationships,
@@ -49,9 +51,12 @@ const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
 const ARTICLE_METADATA_KEYS = new Set([
   'authors',
   'category',
+  'checkpoint_id',
+  'created_at',
   'description',
   'difficulty',
   'domain',
+  'exercises',
   'id',
   'kubernetes',
   'labs',
@@ -65,6 +70,7 @@ const ARTICLE_METADATA_KEYS = new Set([
   'tags',
   'title',
   'type',
+  'updated_at',
   'url',
 ]);
 
@@ -173,6 +179,30 @@ export async function parseGitContentSnapshot(
     const article = sourceArticle(metadata, sourceYamlPath, sourceHtmlPath);
     article.errors.push(...errors);
     article.sourceFiles = [sourceYamlPath, sourceHtmlPath];
+
+    const checkpointPath = path.join(path.dirname(yamlPath), 'checkpoint.yaml');
+    if (statSync(checkpointPath, { throwIfNoEntry: false })?.isFile()) {
+      const sourceCheckpointPath = toSourcePath(root, checkpointPath);
+      article.sourceFiles.push(sourceCheckpointPath);
+      try {
+        const checkpointYaml = readBoundedFile(checkpointPath);
+        const parsedCheckpoint = parseCheckpointSidecar(
+          checkpointYaml,
+          article.slug,
+          sourceCheckpointPath,
+        );
+        article.checkpoint = parsedCheckpoint;
+      } catch (error) {
+        article.errors.push(
+          issue(
+            'invalid_checkpoint_metadata',
+            errorMessage(error),
+            sourceCheckpointPath,
+          ),
+        );
+      }
+    }
+
     article.sourceChecksumSha256 =
       yamlText === null || htmlText === null
         ? null
@@ -279,6 +309,99 @@ export async function parseGitContentSnapshot(
     pathRecords,
     catalog,
     sourceErrors,
+  };
+}
+
+function parseCheckpointSidecar(
+  yamlText: string,
+  articleSlug: string | null,
+  sourcePath: string,
+): GitContentCheckpointRecord {
+  const raw = asRecord(parseYaml(yamlText));
+  if (!raw) throw new Error('Checkpoint YAML must contain an object.');
+  const slug =
+    nonEmptyString(raw['article_slug'])?.replace(/^\/+|\/+$/g, '') ??
+    articleSlug;
+  const title = nonEmptyString(raw['title']);
+  const passingScore =
+    typeof raw['passing_score'] === 'number' &&
+    Number.isInteger(raw['passing_score']) &&
+    raw['passing_score'] >= 1 &&
+    raw['passing_score'] <= 100
+      ? raw['passing_score']
+      : 70;
+  const rawQuestions = raw['questions'];
+  if (
+    !slug ||
+    !title ||
+    !Array.isArray(rawQuestions) ||
+    rawQuestions.length === 0
+  ) {
+    throw new Error(
+      'Checkpoint YAML requires article_slug, title, and a non-empty questions array.',
+    );
+  }
+  const questions: GitContentCheckpointQuestion[] = rawQuestions.map(
+    (entry, index) => {
+      const q = asRecord(entry);
+      if (!q) {
+        throw new Error(`Checkpoint question[${index}] must be an object.`);
+      }
+      const id = nonEmptyString(q['id']);
+      const prompt = nonEmptyString(q['prompt']);
+      const options = Array.isArray(q['options'])
+        ? q['options'].filter((o): o is string => typeof o === 'string')
+        : [];
+      const correctIndex =
+        typeof q['correct_index'] === 'number'
+          ? q['correct_index']
+          : typeof q['correctIndex'] === 'number'
+            ? q['correctIndex']
+            : -1;
+      const explanation =
+        typeof q['explanation'] === 'string' ? q['explanation'].trim() : '';
+      if (
+        !id ||
+        !prompt ||
+        options.length < 2 ||
+        !Number.isInteger(correctIndex) ||
+        correctIndex < 0 ||
+        correctIndex >= options.length
+      ) {
+        throw new Error(
+          `Checkpoint question[${index}] has invalid id, prompt, options, or correct_index.`,
+        );
+      }
+      const sectionAnchor = nonEmptyString(q['section_anchor']) ?? undefined;
+      const promptVi = nonEmptyString(q['prompt_vi']) ?? undefined;
+      const rawOptionsVi = q['options_vi'];
+      const optionsVi =
+        Array.isArray(rawOptionsVi) &&
+        rawOptionsVi.length === options.length &&
+        rawOptionsVi.every((o): o is string => typeof o === 'string')
+          ? rawOptionsVi
+          : undefined;
+      const explanationVi = nonEmptyString(q['explanation_vi']) ?? undefined;
+
+      return {
+        id,
+        ...(sectionAnchor ? { sectionAnchor } : {}),
+        prompt,
+        ...(promptVi ? { promptVi } : {}),
+        options,
+        ...(optionsVi ? { optionsVi } : {}),
+        correctIndex,
+        explanation,
+        ...(explanationVi ? { explanationVi } : {}),
+      };
+    },
+  );
+  return {
+    articleSlug: slug,
+    title,
+    passingScore,
+    questions,
+    sourcePath,
   };
 }
 
@@ -799,6 +922,7 @@ function validateRelationshipMetadata(
 ): void {
   for (const field of [
     'authors',
+    'exercises',
     'labs',
     'legacy_urls',
     'prerequisites',
@@ -820,7 +944,14 @@ function validateRelationshipMetadata(
       );
     }
   }
-  for (const field of ['category', 'difficulty', 'domain']) {
+  for (const field of [
+    'category',
+    'checkpoint_id',
+    'created_at',
+    'difficulty',
+    'domain',
+    'updated_at',
+  ]) {
     const value = metadata[field];
     if (value !== undefined && typeof value !== 'string') {
       errors.push(
@@ -1521,20 +1652,29 @@ function addSvgBlock(
   element: HtmlElement,
   nodePath: string,
   context: ConversionContext,
+  captionText?: string,
 ): void {
-  context.warnings.push(
-    issue(
-      'svg_diagram_preserved_as_code',
-      'SVG source is preserved in an inert code block; Content V1 has no asset storage or SVG renderer.',
-      context.sourcePath,
-    ),
-  );
+  const titleEl = findFirstElement(element, 'title');
+  const titleText = titleEl ? textContent(titleEl).trim() : '';
+  const ariaLabel = getAttribute(element, 'aria-label')?.trim() ?? '';
+  const rawAlt =
+    ariaLabel || titleText || captionText || 'Architecture diagram';
+  const alt = rawAlt.slice(0, 300).trim() || 'Architecture diagram';
+  const caption =
+    captionText && captionText.trim().length > 0
+      ? captionText.trim().slice(0, 300)
+      : undefined;
   addBlock(
     {
       id: blockId(context.sourceId, nodePath),
-      type: 'code',
+      type: 'diagram',
       version: 1,
-      props: { language: 'svg', code: context.parser.serializeOuter(element) },
+      props: {
+        format: 'svg',
+        svg: context.parser.serializeOuter(element),
+        alt,
+        ...(caption ? { caption } : {}),
+      },
     },
     context,
   );
@@ -1706,8 +1846,8 @@ function inlineChildren(
   if (node.namespaceURI === SVG_NAMESPACE || tag === 'svg') {
     context.warnings.push(
       issue(
-        'inline_svg_moved_to_code',
-        'Inline SVG was preserved as a separate inert code block.',
+        'inline_svg_promoted_to_diagram',
+        'Inline SVG was promoted to a separate diagram block.',
         context.sourcePath,
       ),
     );

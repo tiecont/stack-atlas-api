@@ -49,17 +49,35 @@ export function isSensitiveFieldName(key: string): boolean {
   return SENSITIVE_KEY_SUFFIXES.some((suffix) => normalized.endsWith(suffix));
 }
 
+let configuredSessionCookieNames = new Set<string>(['stack_atlas_session']);
+
+export function configureSessionCookieName(cookieName: string): void {
+  const trimmed = cookieName.trim();
+  if (trimmed.length > 0) {
+    configuredSessionCookieNames = new Set(['stack_atlas_session', trimmed]);
+  }
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export function redactString(value: string): string {
+  const cookieNamesPattern = [...configuredSessionCookieNames]
+    .map(escapeRegExp)
+    .join('|');
+  const cookieRegex = new RegExp(
+    `(${cookieNamesPattern}|session_token|cookie|authorization)=([^;\\s]+)`,
+    'gi',
+  );
   return value
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*/gi, '$1 [REDACTED]')
+    .replace(/\bsa_live_[A-Za-z0-9_-]{8,}/gi, 'sa_live_[REDACTED]')
     .replace(
       /([?&](?:token|password|secret|authorization|cookie|api_key|apikey)=)[^&\s#]+/gi,
       '$1[REDACTED]',
     )
-    .replace(
-      /(stack_atlas_session|session_token|cookie|authorization)=([^;\s]+)/gi,
-      '$1=[REDACTED]',
-    )
+    .replace(cookieRegex, '$1=[REDACTED]')
     .replace(/(postgres(?:ql)?:\/\/)([^:@\s]+):([^@\s]+)@/gi, '$1[REDACTED]@');
 }
 

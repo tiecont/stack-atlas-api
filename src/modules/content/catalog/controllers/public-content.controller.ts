@@ -1,4 +1,12 @@
-import { Controller, Get, Header, Param, Query } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Header,
+  Param,
+  Query,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
 import {
   ApiExtraModels,
   ApiNotFoundResponse,
@@ -10,8 +18,16 @@ import {
   ApiServiceUnavailableResponse,
   ApiTags,
 } from '@nestjs/swagger';
+import type { Request } from 'express';
+import { RateLimit } from '../../../../common/http/security/rate-limit.decorator';
+import { RateLimitGuard } from '../../../../common/http/security/rate-limit.guard';
 import { ProblemDetailsDto } from '../../../../common/openapi/problem-details.dto';
 import { problemDetailsResponse } from '../../../../common/openapi/problem-response';
+import {
+  OptionalApiKeyOrPublicGuard,
+  RequireApiKeyScopes,
+  type ApiKeyAuthenticatedRequest,
+} from '../../../organizations/guards/api-key-auth.guard';
 import { ContentCatalogService } from '../services/content-catalog.service';
 import type { PublishedContentRecord } from '../types/content-catalog.types';
 import {
@@ -21,6 +37,7 @@ import {
   PublicContentSearchItemResponseDto,
   PublicContentSearchResponseDto,
   PublicContentCatalogResponseDto,
+  ResolveRedirectResponseDto,
 } from '../dto/content-catalog.dto';
 import { withContentProblems } from '../helpers/content-http-problems';
 import { ContentItemNotFoundError } from '../types/content-catalog.types';
@@ -32,12 +49,16 @@ import { ContentItemNotFoundError } from '../types/content-catalog.types';
   ContentSeoResponseDto,
   PublicContentSearchItemResponseDto,
   PublicContentCatalogResponseDto,
+  ResolveRedirectResponseDto,
 )
 @Controller('content')
 export class PublicContentController {
   constructor(private readonly catalog: ContentCatalogService) {}
 
   @Get('search')
+  @UseGuards(OptionalApiKeyOrPublicGuard, RateLimitGuard)
+  @RequireApiKeyScopes('content:read')
+  @RateLimit('public_search')
   @Header('Cache-Control', 'public, max-age=60, stale-while-revalidate=300')
   @ApiOperation({ summary: 'Search published article content' })
   @ApiQuery({ name: 'q', required: false, maxLength: 160 })
@@ -45,17 +66,24 @@ export class PublicContentController {
   @ApiResponse(problemDetailsResponse(400, 'Invalid public content search'))
   searchPublished(
     @Query('q') query: unknown,
+    @Req() request?: Request & ApiKeyAuthenticatedRequest,
   ): Promise<PublicContentSearchResponseDto> {
     return withContentProblems(
       (async () => ({
-        items: (await this.catalog.searchPublishedContent(query)).map(
-          toPublicContentSearchItem,
-        ),
+        items: (
+          await this.catalog.searchPublishedContent(
+            query,
+            request?.apiKeyPrincipal?.orgId,
+          )
+        ).map(toPublicContentSearchItem),
       }))(),
     );
   }
 
   @Get('catalog')
+  @UseGuards(OptionalApiKeyOrPublicGuard, RateLimitGuard)
+  @RequireApiKeyScopes('content:read')
+  @RateLimit('public_catalog')
   @Header('Cache-Control', 'public, max-age=60, stale-while-revalidate=300')
   @ApiOperation({ summary: 'Get the published content catalog metadata' })
   @ApiOkResponse({ type: PublicContentCatalogResponseDto })
@@ -85,7 +113,25 @@ export class PublicContentController {
     );
   }
 
+  @Get('redirects/resolve')
+  @UseGuards(OptionalApiKeyOrPublicGuard, RateLimitGuard)
+  @RequireApiKeyScopes('content:read')
+  @RateLimit('public_catalog')
+  @Header('Cache-Control', 'public, max-age=60, stale-while-revalidate=300')
+  @ApiOperation({
+    summary: 'Resolve a historical or legacy slug redirect in O(1)',
+  })
+  @ApiQuery({ name: 'slug', required: true, maxLength: 512 })
+  @ApiOkResponse({ type: ResolveRedirectResponseDto })
+  resolveRedirect(
+    @Query('slug') slug: unknown,
+  ): Promise<ResolveRedirectResponseDto> {
+    return withContentProblems(this.catalog.resolveRedirect(slug));
+  }
+
   @Get(':slug')
+  @UseGuards(OptionalApiKeyOrPublicGuard)
+  @RequireApiKeyScopes('content:read')
   @Header('Cache-Control', 'no-store')
   @ApiOperation({ summary: 'Get a published content document by slug' })
   @ApiParam({
@@ -103,10 +149,16 @@ export class PublicContentController {
   @ApiNotFoundResponse(
     problemDetailsResponse(404, 'Published content was not found'),
   )
-  getPublished(@Param('slug') slug: string): Promise<PublicContentResponseDto> {
+  getPublished(
+    @Param('slug') slug: string,
+    @Req() request?: Request & ApiKeyAuthenticatedRequest,
+  ): Promise<PublicContentResponseDto> {
     return withContentProblems(
       (async () => {
-        const published = await this.catalog.findPublishedBySlug(slug);
+        const published = await this.catalog.findPublishedBySlug(
+          slug,
+          request?.apiKeyPrincipal?.orgId,
+        );
         if (!published) throw new ContentItemNotFoundError();
         return toPublicContentResponse(published);
       })(),

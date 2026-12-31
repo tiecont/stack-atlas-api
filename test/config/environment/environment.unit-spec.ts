@@ -62,15 +62,47 @@ describe('validateEnvironment', () => {
         ...validValues,
         NODE_ENV: 'production',
         CORS_ORIGINS: 'http://learn.example',
+        SSO_ENCRYPTION_KEY: 'prod-encryption-key-with-at-least-32-chars!',
       }),
     ).toThrow('HTTPS in production');
+    expect(() =>
+      validateEnvironment({
+        ...validValues,
+        NODE_ENV: 'production',
+        CORS_ORIGINS: 'https://learn.example',
+      }),
+    ).toThrow('SSO_ENCRYPTION_KEY');
     expect(
       validateEnvironment({
         ...validValues,
         NODE_ENV: 'production',
         CORS_ORIGINS: 'https://learn.example',
+        SSO_ENCRYPTION_KEY: 'prod-encryption-key-with-at-least-32-chars!',
       }).application,
-    ).toMatchObject({ session: { secure: true } });
+    ).toMatchObject({ session: { secure: true, cookiePath: '/api/v1' } });
+    expect(
+      validateEnvironment({
+        ...validValues,
+        NODE_ENV: 'production',
+        CORS_ORIGINS: 'https://learn.example',
+        SSO_ENCRYPTION_KEY: 'prod-encryption-key-with-at-least-32-chars!',
+        SESSION_COOKIE_NAME: '__Host-stack_atlas_session',
+      }).application,
+    ).toMatchObject({
+      session: {
+        cookieName: '__Host-stack_atlas_session',
+        cookiePath: '/',
+        secure: true,
+      },
+    });
+    expect(() =>
+      validateEnvironment({
+        ...validValues,
+        NODE_ENV: 'development',
+        SESSION_COOKIE_NAME: '__Host-stack_atlas_session',
+        SESSION_COOKIE_SECURE: 'false',
+      }),
+    ).toThrow('SESSION_COOKIE_SECURE=true');
   });
 
   it('allows an explicitly empty CORS allowlist and rejects invalid cookie names', () => {
@@ -80,5 +112,48 @@ describe('validateEnvironment', () => {
     expect(() =>
       validateEnvironment({ ...validValues, SESSION_COOKIE_NAME: 'bad name' }),
     ).toThrow('SESSION_COOKIE_NAME');
+  });
+
+  it('parses EMAIL_PROVIDER, EMAIL_FROM, SMTP_HOST, SMTP_PORT, and SES_REGION with safe defaults', () => {
+    expect(validateEnvironment(validValues).application).toMatchObject({
+      email: {
+        provider: 'console',
+        from: 'noreply@stack-atlas.local',
+      },
+    });
+
+    expect(
+      validateEnvironment({
+        ...validValues,
+        EMAIL_PROVIDER: 'smtp',
+        EMAIL_FROM: 'security@stack-atlas.example',
+        SMTP_HOST: 'smtp.stack-atlas.example',
+        SMTP_PORT: '465',
+      }).application,
+    ).toMatchObject({
+      email: {
+        provider: 'smtp',
+        from: 'security@stack-atlas.example',
+        smtpHost: 'smtp.stack-atlas.example',
+        smtpPort: 465,
+      },
+    });
+
+    expect(
+      validateEnvironment({
+        ...validValues,
+        EMAIL_PROVIDER: 'ses',
+        SES_REGION: 'ap-southeast-1',
+      }).application,
+    ).toMatchObject({
+      email: {
+        provider: 'ses',
+        sesRegion: 'ap-southeast-1',
+      },
+    });
+
+    expect(() =>
+      validateEnvironment({ ...validValues, EMAIL_PROVIDER: 'mailgun' }),
+    ).toThrow('EMAIL_PROVIDER');
   });
 });

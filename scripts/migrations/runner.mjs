@@ -312,22 +312,47 @@ async function readAppliedMigrations(pool) {
 
 async function applyFeatureMigration(pool, migration, direction) {
   const client = await pool.connect();
+  const isTransactional = migration.instance.transactional !== false;
   try {
-    await client.query('BEGIN');
-    await migration.instance[direction](client);
-    if (direction === 'up') {
-      await client.query(
-        `INSERT INTO ${historyTable} (migration_name, migration_kind) VALUES ($1, $2)`,
-        [migration.name, migration.kind],
-      );
+    if (isTransactional) {
+      await client.query('BEGIN');
+      await client.query("SET LOCAL lock_timeout = '5s'");
+      await migration.instance[direction](client);
+      if (direction === 'up') {
+        await client.query(
+          `INSERT INTO ${historyTable} (migration_name, migration_kind) VALUES ($1, $2)`,
+          [migration.name, migration.kind],
+        );
+      } else {
+        await client.query(
+          `DELETE FROM ${historyTable} WHERE migration_name = $1`,
+          [migration.name],
+        );
+      }
+      await client.query('COMMIT');
     } else {
-      await client.query(`DELETE FROM ${historyTable} WHERE migration_name = $1`, [
-        migration.name,
-      ]);
+      await client.query("SET lock_timeout = '5s'");
+      try {
+        await migration.instance[direction](client);
+        if (direction === 'up') {
+          await client.query(
+            `INSERT INTO ${historyTable} (migration_name, migration_kind) VALUES ($1, $2)`,
+            [migration.name, migration.kind],
+          );
+        } else {
+          await client.query(
+            `DELETE FROM ${historyTable} WHERE migration_name = $1`,
+            [migration.name],
+          );
+        }
+      } finally {
+        await client.query('RESET lock_timeout').catch(() => undefined);
+      }
     }
-    await client.query('COMMIT');
   } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
+    if (isTransactional) {
+      await client.query('ROLLBACK').catch(() => undefined);
+    }
     throw error;
   } finally {
     client.release();

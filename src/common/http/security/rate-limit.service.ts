@@ -1,10 +1,17 @@
-import { Injectable, Optional } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  Optional,
+  type OnModuleDestroy,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   DEFAULT_RATE_LIMIT_CONFIG,
   getRateLimitConfig,
   type RateLimitRuleConfig,
 } from '../../../config/application-config';
+import { MetricsService } from '../../observability/metrics.service';
+import { RedisRateLimitStore } from './redis-rate-limit-store';
 
 export interface RateLimitDecision {
   allowed: boolean;
@@ -21,16 +28,51 @@ interface RateLimitBucket {
 
 const INCREMENTAL_SWEEP_BUDGET = 8;
 
-/** In-memory sliding-window rate limiter with strict bounded-key LRU eviction. */
+/** Sliding-window rate limiter with optional Redis distributed backend and bounded-LRU fallback. */
 @Injectable()
-export class RateLimitService {
+export class RateLimitService implements OnModuleDestroy {
+  private readonly logger = new Logger(RateLimitService.name);
   private readonly buckets = new Map<string, RateLimitBucket>();
   private readonly maxTrackedKeys: number;
+  private readonly redisStore: RedisRateLimitStore | null;
 
-  constructor(@Optional() configService?: ConfigService) {
-    this.maxTrackedKeys = configService
-      ? getRateLimitConfig(configService).maxTrackedKeys
-      : DEFAULT_RATE_LIMIT_CONFIG.maxTrackedKeys;
+  constructor(
+    @Optional() configService?: ConfigService,
+    @Optional() private readonly metrics?: MetricsService,
+  ) {
+    const config = configService
+      ? getRateLimitConfig(configService)
+      : DEFAULT_RATE_LIMIT_CONFIG;
+    this.maxTrackedKeys = config.maxTrackedKeys;
+    this.redisStore = config.redisUrl
+      ? new RedisRateLimitStore(config.redisUrl)
+      : null;
+  }
+
+  onModuleDestroy(): void {
+    this.redisStore?.destroy();
+  }
+
+  isDistributed(): boolean {
+    return this.redisStore !== null;
+  }
+
+  async consumeAsync(
+    key: string,
+    rule: RateLimitRuleConfig,
+    nowMs = Date.now(),
+  ): Promise<RateLimitDecision> {
+    if (this.redisStore) {
+      try {
+        return await this.redisStore.consume(key, rule, nowMs);
+      } catch (error) {
+        this.metrics?.recordRateLimitFallback();
+        this.logger.warn(
+          `Redis rate limiter unavailable, falling back to local LRU: ${error instanceof Error ? error.message : 'unknown'}`,
+        );
+      }
+    }
+    return this.consume(key, rule, nowMs);
   }
 
   consume(

@@ -1,6 +1,8 @@
 import type {
+  ExecutionGraderModeV1,
   ExecutionGraderSpecV1,
   ExecutionLimitsV1,
+  ExecutionModeV1,
   ExecutionRequestedEventV1,
   ExecutionRuntimeV1,
   ExecutionSourceFileV1,
@@ -30,7 +32,9 @@ export const SUBMISSION_STATUSES = Object.values(
 export interface SubmissionRecord {
   id: string;
   accountId: string;
+  orgId?: string | null;
   executionId: string;
+  executionMode?: ExecutionModeV1;
   idempotencyKey: string | null;
   exerciseId: string;
   exerciseVersion: string;
@@ -54,6 +58,7 @@ export interface SubmissionRecord {
 export interface SubmissionSummaryRecord {
   id: string;
   executionId: string;
+  executionMode?: ExecutionModeV1;
   exerciseId: string;
   exerciseVersion: string;
   runtime: ExecutionRuntimeV1;
@@ -73,12 +78,12 @@ export interface CreateSubmissionInput {
   exerciseVersion: string;
   runtime: ExecutionRuntimeV1;
   sourceFiles: ExecutionSourceFileV1[];
-  graderSpec: {
-    mode: 'go_test';
+  graderSpec?: {
+    mode: ExecutionGraderModeV1;
     entryPackage: string;
     testFiles: ExecutionSourceFileV1[];
   };
-  limits: {
+  limits?: {
     timeoutMs: number;
     memoryMb: number;
     cpuMillicores: number;
@@ -91,6 +96,15 @@ export interface CreateSubmissionMetadata {
   idempotencyKey?: string | null;
   correlationId?: string;
   traceparent?: string;
+  orgId?: string | null;
+  actorSessionId?: string | null;
+}
+
+export interface RunPlaygroundInput {
+  runtime: ExecutionRuntimeV1;
+  sourceFiles: ExecutionSourceFileV1[];
+  stdin?: string;
+  exerciseId?: string;
 }
 
 export interface CreateSubmissionResult {
@@ -102,12 +116,15 @@ export interface ListSubmissionsQuery {
   limit: number;
   offset: number;
   status?: SubmissionStatus;
+  exerciseId?: string;
+  cursor?: string;
 }
 
 export interface ListSubmissionsResult {
   items: SubmissionSummaryRecord[];
   limit: number;
   offset: number;
+  nextCursor?: string | null;
 }
 
 export interface OutboxEventRecord {
@@ -174,6 +191,14 @@ export class StaleSubmissionTransitionError extends Error {
       `Cannot transition submission from ${currentStatus} to ${targetStatus}.`,
     );
     this.name = 'StaleSubmissionTransitionError';
+  }
+}
+
+/** Raised when a submissions list pagination cursor is malformed. */
+export class InvalidSubmissionCursorError extends Error {
+  constructor(message = 'The pagination cursor is malformed.') {
+    super(message);
+    this.name = 'InvalidSubmissionCursorError';
   }
 }
 

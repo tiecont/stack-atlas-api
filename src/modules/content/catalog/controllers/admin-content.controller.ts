@@ -26,6 +26,7 @@ import type { Request } from 'express';
 import { StructuredProblemException } from '../../../../common/errors/problem-details';
 import { MetricsService } from '../../../../common/observability/metrics.service';
 import { StructuredLoggerService } from '../../../../common/observability/structured-logger.service';
+import { AuditService } from '../../../audit/services/audit.service';
 import { ProblemDetailsDto } from '../../../../common/openapi/problem-details.dto';
 import { problemDetailsResponse } from '../../../../common/openapi/problem-response';
 import { OriginGuard } from '../../../../common/http/security/origin.guard';
@@ -44,9 +45,12 @@ import type {
   PublishedContentRecord,
 } from '../types/content-catalog.types';
 import {
+  ContentDiffQueryDto,
   ContentDocumentResponseDto,
   ContentItemResponseDto,
   ContentListResponseDto,
+  ContentMetricsResponseDto,
+  ContentRevisionDiffResponseDto,
   ContentRevisionListResponseDto,
   ContentRevisionResponseDto,
   ContentRevisionSummaryResponseDto,
@@ -66,6 +70,8 @@ import { withContentProblems } from '../helpers/content-http-problems';
   ProblemDetailsDto,
   ContentDocumentResponseDto,
   ContentItemResponseDto,
+  ContentMetricsResponseDto,
+  ContentRevisionDiffResponseDto,
   ContentRevisionSummaryResponseDto,
   ContentRevisionResponseDto,
   PublishedContentResponseDto,
@@ -76,7 +82,24 @@ export class AdminContentController {
     private readonly catalog: ContentCatalogService,
     @Optional() private readonly metrics?: MetricsService,
     @Optional() private readonly logger?: StructuredLoggerService,
+    @Optional() private readonly audit?: AuditService,
   ) {}
+
+  @Get('metrics')
+  @UseGuards(SessionAuthGuard, PermissionGuard)
+  @RequirePermissions(PLATFORM_PERMISSION.CONTENT_READ)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Get aggregated admin content status counts' })
+  @ApiOkResponse({ type: ContentMetricsResponseDto })
+  @ApiResponse(problemDetailsResponse(401, 'A valid session is required'))
+  @ApiResponse(problemDetailsResponse(403, 'The session lacks content:read'))
+  getMetrics(
+    @Req() request: Request & AuthenticatedRequest,
+  ): Promise<ContentMetricsResponseDto> {
+    return withContentProblems(
+      this.catalog.getContentMetrics(request.principal),
+    );
+  }
 
   @Get()
   @UseGuards(SessionAuthGuard, PermissionGuard)
@@ -228,6 +251,111 @@ export class AdminContentController {
       }),
       () => this.catalog.submitForReview(contentId, request.principal),
     ).then(toContentItemResponse);
+  }
+
+  @Post(':id/return-to-draft')
+  @UseGuards(SessionAuthGuard, OriginGuard, PermissionGuard)
+  @RequirePermissions(PLATFORM_PERMISSION.CONTENT_UPDATE)
+  @Header('Cache-Control', 'no-store')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Return an in-review content item back to draft' })
+  @ApiOkResponse({ type: ContentItemResponseDto })
+  @ApiResponse(problemDetailsResponse(401, 'A valid session is required'))
+  @ApiResponse(problemDetailsResponse(403, 'The session lacks content:update'))
+  @ApiResponse(problemDetailsResponse(404, 'Content item not found'))
+  @ApiResponse(problemDetailsResponse(409, 'Invalid lifecycle state'))
+  returnToDraft(
+    @Param('id', new ParseUUIDPipe()) contentId: string,
+    @Req() request: Request & AuthenticatedRequest,
+  ): Promise<ContentItemResponseDto> {
+    return this.auditMutation(
+      'content.return_to_draft',
+      request,
+      (updated) => ({
+        contentId,
+        ...(updated ? { status: updated.status } : {}),
+      }),
+      () => this.catalog.returnToDraft(contentId, request.principal),
+    ).then(toContentItemResponse);
+  }
+
+  @Post(':id/reopen-draft')
+  @UseGuards(SessionAuthGuard, OriginGuard, PermissionGuard)
+  @RequirePermissions(PLATFORM_PERMISSION.CONTENT_UPDATE)
+  @Header('Cache-Control', 'no-store')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Reopen a published content item as a new draft' })
+  @ApiOkResponse({ type: ContentItemResponseDto })
+  @ApiResponse(problemDetailsResponse(401, 'A valid session is required'))
+  @ApiResponse(problemDetailsResponse(403, 'The session lacks content:update'))
+  @ApiResponse(problemDetailsResponse(404, 'Content item not found'))
+  @ApiResponse(problemDetailsResponse(409, 'Invalid lifecycle state'))
+  reopenDraft(
+    @Param('id', new ParseUUIDPipe()) contentId: string,
+    @Req() request: Request & AuthenticatedRequest,
+  ): Promise<ContentItemResponseDto> {
+    return this.auditMutation(
+      'content.reopen_draft',
+      request,
+      (updated) => ({
+        contentId,
+        ...(updated ? { status: updated.status } : {}),
+      }),
+      () => this.catalog.startDraft(contentId, request.principal),
+    ).then(toContentItemResponse);
+  }
+
+  @Post(':id/restore')
+  @UseGuards(SessionAuthGuard, OriginGuard, PermissionGuard)
+  @RequirePermissions(PLATFORM_PERMISSION.CONTENT_ARCHIVE)
+  @Header('Cache-Control', 'no-store')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Restore an archived content item back to draft' })
+  @ApiOkResponse({ type: ContentItemResponseDto })
+  @ApiResponse(problemDetailsResponse(401, 'A valid session is required'))
+  @ApiResponse(problemDetailsResponse(403, 'The session lacks content:archive'))
+  @ApiResponse(problemDetailsResponse(404, 'Content item not found'))
+  @ApiResponse(problemDetailsResponse(409, 'Invalid lifecycle state'))
+  restore(
+    @Param('id', new ParseUUIDPipe()) contentId: string,
+    @Req() request: Request & AuthenticatedRequest,
+  ): Promise<ContentItemResponseDto> {
+    return this.auditMutation(
+      'content.restore',
+      request,
+      (updated) => ({
+        contentId,
+        ...(updated ? { status: updated.status } : {}),
+      }),
+      () => this.catalog.restoreArchivedContent(contentId, request.principal),
+    ).then(toContentItemResponse);
+  }
+
+  @Get(':id/diff')
+  @UseGuards(SessionAuthGuard, PermissionGuard)
+  @RequirePermissions(PLATFORM_PERMISSION.CONTENT_READ)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Compare two revisions of a content item at block granularity',
+  })
+  @ApiOkResponse({ type: ContentRevisionDiffResponseDto })
+  @ApiResponse(problemDetailsResponse(400, 'Invalid revision IDs'))
+  @ApiResponse(problemDetailsResponse(401, 'A valid session is required'))
+  @ApiResponse(problemDetailsResponse(403, 'The session lacks content:read'))
+  @ApiResponse(problemDetailsResponse(404, 'Content revision not found'))
+  diffRevisions(
+    @Param('id', new ParseUUIDPipe()) contentId: string,
+    @Query() query: ContentDiffQueryDto,
+    @Req() request: Request & AuthenticatedRequest,
+  ): Promise<ContentRevisionDiffResponseDto> {
+    return withContentProblems(
+      this.catalog.diffRevisions(
+        contentId,
+        query.fromRevisionId,
+        query.toRevisionId,
+        request.principal,
+      ),
+    );
   }
 
   @Get(':id/revisions')
@@ -398,6 +526,18 @@ export class AdminContentController {
         },
         AdminContentController.name,
       );
+      await this.audit?.record({
+        actorAccountId: request.principal.accountId,
+        actorSessionId: request.principal.sessionId,
+        action,
+        resourceType: 'content',
+        resourceId:
+          typeof buildTarget(result)['contentId'] === 'string'
+            ? (buildTarget(result)['contentId'] as string)
+            : null,
+        outcome: 'succeeded',
+        metadata: buildTarget(result),
+      });
       return result;
     } catch (error) {
       this.metrics?.recordAdminMutation(action, 'failed');
@@ -429,6 +569,10 @@ function toContentItemResponse(
     contentKey: item.contentKey,
     slug: item.slug,
     status: item.status,
+    ...(item.title !== undefined ? { title: item.title } : {}),
+    ...(item.latestRevisionNumber !== undefined
+      ? { latestRevisionNumber: item.latestRevisionNumber }
+      : {}),
     latestRevisionId: item.latestRevisionId,
     publishedRevisionId: item.publishedRevisionId,
     createdBy: item.createdBy,

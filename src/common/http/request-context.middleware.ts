@@ -1,5 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { getObservabilitySink } from '../observability/observability-sink';
 import { sanitizeLogPath } from '../observability/redaction';
 import { CORRELATION_ID_HEADER, REQUEST_ID_HEADER } from './http.constants';
@@ -29,24 +29,25 @@ export function requestContextMiddleware(
   next: NextFunction,
 ): void {
   const startedAtNs = process.hrtime.bigint();
-  const requestId = randomUUID();
+  const requestId =
+    extractRequestId(request.headers['x-request-id']) ?? randomUUID();
   const correlationId =
     extractCorrelationId(request.headers['x-correlation-id']) ?? requestId;
-  const traceparent = extractTraceparent(request.headers['traceparent']);
+  const traceparent =
+    extractTraceparent(request.headers['traceparent']) ?? generateTraceparent();
 
   request.requestId = requestId;
   request.correlationId = correlationId;
-  if (traceparent !== undefined) {
-    request.traceparent = traceparent;
-  }
+  request.traceparent = traceparent;
 
   response.setHeader(REQUEST_ID_HEADER, requestId);
   response.setHeader(CORRELATION_ID_HEADER, correlationId);
+  response.setHeader('traceparent', traceparent);
 
   const contextStore: RequestContextStore = {
     requestId,
     correlationId,
-    ...(traceparent !== undefined ? { traceparent } : {}),
+    traceparent,
   };
 
   response.once('finish', () => {
@@ -81,6 +82,26 @@ export function requestContextMiddleware(
   runWithRequestContext(contextStore, () => {
     next();
   });
+}
+
+function extractRequestId(
+  headerValue: string | string[] | undefined,
+): string | undefined {
+  if (typeof headerValue !== 'string') {
+    return undefined;
+  }
+  const trimmed = headerValue.trim();
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+    trimmed,
+  )
+    ? trimmed
+    : undefined;
+}
+
+function generateTraceparent(): string {
+  const traceId = randomBytes(16).toString('hex');
+  const spanId = randomBytes(8).toString('hex');
+  return `00-${traceId}-${spanId}-01`;
 }
 
 function extractCorrelationId(

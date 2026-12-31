@@ -144,4 +144,40 @@ describe('SubmissionResultService', () => {
       service.applyResultEvent(structuredClone(resultFixture)),
     ).rejects.toBeInstanceOf(StaleSubmissionTransitionError);
   });
+
+  it('publishes SSE updates for scratchpad runs while skipping PRACTICED learning evidence and graded billing debits', async () => {
+    const repository = makeRepository();
+    const scratchSubmission = {
+      ...makePassedSubmission(),
+      executionMode: 'scratchpad' as const,
+    };
+    repository.applyExecutionResult.mockResolvedValue({
+      applied: true,
+      submission: scratchSubmission,
+      eventId: resultFixture.event_id,
+      executionId: resultFixture.data.execution_id,
+    });
+
+    const events = { publishUpdate: vi.fn() };
+    const learning = { recordPassedSubmissionEvidence: vi.fn() };
+    const billing = { recordExecutionComputeUsage: vi.fn() };
+
+    const service = new SubmissionResultService(
+      repository as unknown as SubmissionsRepository,
+      events as never,
+      learning as never,
+      billing as never,
+    );
+
+    const outcome = await service.applyResultEvent(
+      structuredClone(resultFixture),
+    );
+    expect(outcome.applied).toBe(true);
+    expect(events.publishUpdate).toHaveBeenCalledWith(
+      scratchSubmission,
+      resultFixture.event_id,
+    );
+    expect(learning.recordPassedSubmissionEvidence).not.toHaveBeenCalled();
+    expect(billing.recordExecutionComputeUsage).not.toHaveBeenCalled();
+  });
 });

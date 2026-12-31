@@ -4,6 +4,8 @@ import { Pool } from 'pg';
 import { getApplicationConfig } from '../config/application-config';
 import { DATABASE_POOL } from './database.constants';
 import { DatabaseService } from './database.service';
+import { UnitOfWorkService } from './unit-of-work.service';
+import { TenantContextService } from '../modules/organizations/services/tenant-context.service';
 
 const logger = new Logger('DatabasePool');
 
@@ -28,7 +30,14 @@ const logger = new Logger('DatabasePool');
       },
     },
     DatabaseService,
+    TenantContextService,
+    UnitOfWorkService,
   ],
-  exports: [DATABASE_POOL, DatabaseService],
+  exports: [
+    DATABASE_POOL,
+    DatabaseService,
+    TenantContextService,
+    UnitOfWorkService,
+  ],
 })
 export class DatabaseModule {}

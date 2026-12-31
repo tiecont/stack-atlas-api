@@ -9,6 +9,8 @@ import { ConfigService } from '@nestjs/config';
 import { Reflector } from '@nestjs/core';
 import type { Response } from 'express';
 import {
+  DEFAULT_PUBLIC_CATALOG_RATE_LIMIT,
+  DEFAULT_PUBLIC_SEARCH_RATE_LIMIT,
   getRateLimitConfig,
   type RateLimitConfig,
   type RateLimitRuleConfig,
@@ -23,19 +25,7 @@ import {
   RATE_LIMIT_SCOPE_METADATA,
   type RateLimitScope,
 } from './rate-limit.decorator';
-import { RateLimitService } from './rate-limit.service';
-
-const SCOPE_TO_RULE_KEY: Record<
-  RateLimitScope,
-  keyof Pick<
-    RateLimitConfig,
-    'accountCreate' | 'authLogin' | 'submissionCreate'
-  >
-> = {
-  account_create: 'accountCreate',
-  auth_login: 'authLogin',
-  submission_create: 'submissionCreate',
-};
+import { RateLimitService, type RateLimitDecision } from './rate-limit.service';
 
 /** Enforces per-route sliding-window rate limits with RFC 9457 429 Problem Details. */
 @Injectable()
@@ -52,7 +42,7 @@ export class RateLimitGuard implements CanActivate {
     this.config = getRateLimitConfig(configService);
   }
 
-  canActivate(context: ExecutionContext): boolean {
+  canActivate(context: ExecutionContext): boolean | Promise<boolean> {
     if (!this.config.enabled) {
       return true;
     }
@@ -71,7 +61,24 @@ export class RateLimitGuard implements CanActivate {
     const response = http.getResponse<Response>();
     const key = buildRateLimitKey(scope, request);
 
+    if (this.rateLimiter.isDistributed()) {
+      return this.rateLimiter
+        .consumeAsync(key, rule)
+        .then((decision) =>
+          this.applyDecision(scope, request, response, decision),
+        );
+    }
+
     const decision = this.rateLimiter.consume(key, rule);
+    return this.applyDecision(scope, request, response, decision);
+  }
+
+  private applyDecision(
+    scope: RateLimitScope,
+    request: RequestWithContext,
+    response: Response,
+    decision: RateLimitDecision,
+  ): boolean {
     response.setHeader('X-RateLimit-Limit', String(decision.limit));
     response.setHeader('X-RateLimit-Remaining', String(decision.remaining));
     response.setHeader('X-RateLimit-Reset', String(decision.resetEpochSeconds));
@@ -106,7 +113,18 @@ export class RateLimitGuard implements CanActivate {
   }
 
   private resolveRule(scope: RateLimitScope): RateLimitRuleConfig {
-    return this.config[SCOPE_TO_RULE_KEY[scope]];
+    switch (scope) {
+      case 'account_create':
+        return this.config.accountCreate;
+      case 'auth_login':
+        return this.config.authLogin;
+      case 'submission_create':
+        return this.config.submissionCreate;
+      case 'public_search':
+        return this.config.publicSearch ?? DEFAULT_PUBLIC_SEARCH_RATE_LIMIT;
+      case 'public_catalog':
+        return this.config.publicCatalog ?? DEFAULT_PUBLIC_CATALOG_RATE_LIMIT;
+    }
   }
 }
 

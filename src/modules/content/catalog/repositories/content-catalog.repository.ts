@@ -22,6 +22,7 @@ import type {
   ContentArticleRouteAuditRow,
   ChangeContentArticleRoute,
   ContentRouteRedirectState,
+  ContentMetricsSummary,
 } from '../types/content-catalog.types';
 import {
   ContentIdentityConflictError,
@@ -44,6 +45,8 @@ interface ContentRow extends QueryResultRow {
   content_type: 'article';
   slug: string;
   status: ContentStatus;
+  title?: string | null;
+  latest_revision_number?: number | null;
   latest_revision_id: string | null;
   published_revision_id: string | null;
   created_by: string | null;
@@ -251,6 +254,7 @@ export class ContentCatalogRepository {
            ON item.content_key = source.metadata->>'contentKey'
           AND item.content_type = 'article'
           AND item.status = 'PUBLISHED'
+          AND item.visibility = 'GLOBAL'
           AND item.archived_at IS NULL
          JOIN stack_atlas.content_revisions AS revision
            ON revision.id = item.published_revision_id
@@ -661,6 +665,7 @@ export class ContentCatalogRepository {
   async listContent(input: {
     limit: number;
     status?: ContentStatus;
+    q?: string;
     before?: ContentListCursor;
   }): Promise<ContentListResult> {
     const values: (string | number)[] = [];
@@ -669,23 +674,34 @@ export class ContentCatalogRepository {
       values.push(value);
       return `$${values.length}`;
     };
-    if (input.status) conditions.push(`status = ${bind(input.status)}`);
+    if (input.status) conditions.push(`item.status = ${bind(input.status)}`);
+    if (input.q && input.q.trim().length > 0) {
+      const pattern = bind(`%${input.q.trim()}%`);
+      conditions.push(
+        `(item.slug ILIKE ${pattern} OR item.content_key ILIKE ${pattern} OR coalesce(latest_rev.document->>'title', '') ILIKE ${pattern})`,
+      );
+    }
     if (input.before) {
       const createdAt = bind(input.before.createdAt);
       const contentId = bind(input.before.contentId);
       conditions.push(
-        `(created_at, id) < (${createdAt}::timestamptz, ${contentId}::uuid)`,
+        `(item.created_at, item.id) < (${createdAt}::timestamptz, ${contentId}::uuid)`,
       );
     }
     const limit = bind(input.limit + 1);
     const result = await this.database.query<ContentListRow>(
-      `SELECT id, content_key, content_type, slug, status,
-              latest_revision_id, published_revision_id, created_by,
-              archived_at, archived_by, created_at, updated_at,
-              created_at::text AS cursor_created_at
-       FROM stack_atlas.content_items
+      `SELECT item.id, item.content_key, item.content_type, item.slug, item.status,
+              latest_rev.document->>'title' AS title,
+              latest_rev.revision_number AS latest_revision_number,
+              item.latest_revision_id, item.published_revision_id, item.created_by,
+              item.archived_at, item.archived_by, item.created_at, item.updated_at,
+              item.created_at::text AS cursor_created_at
+       FROM stack_atlas.content_items AS item
+       LEFT JOIN stack_atlas.content_revisions AS latest_rev
+         ON latest_rev.id = item.latest_revision_id
+        AND latest_rev.content_item_id = item.id
        ${conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''}
-       ORDER BY created_at DESC, id DESC
+       ORDER BY item.created_at DESC, item.id DESC
        LIMIT ${limit}`,
       values,
     );
@@ -700,6 +716,67 @@ export class ContentCatalogRepository {
           ? { createdAt: last.cursor_created_at, contentId: last.id }
           : null,
     };
+  }
+
+  async getContentMetrics(): Promise<ContentMetricsSummary> {
+    const result = await this.database.query<{
+      total: number;
+      published: number;
+      in_review: number;
+      draft: number;
+      archived: number;
+    }>(
+      `SELECT
+         COUNT(*)::int AS total,
+         COUNT(*) FILTER (WHERE status = 'PUBLISHED')::int AS published,
+         COUNT(*) FILTER (WHERE status = 'IN_REVIEW')::int AS in_review,
+         COUNT(*) FILTER (WHERE status = 'DRAFT')::int AS draft,
+         COUNT(*) FILTER (WHERE status = 'ARCHIVED')::int AS archived
+       FROM stack_atlas.content_items`,
+    );
+    const row = result.rows[0];
+    return {
+      total: row?.total ?? 0,
+      published: row?.published ?? 0,
+      inReview: row?.in_review ?? 0,
+      draft: row?.draft ?? 0,
+      archived: row?.archived ?? 0,
+    };
+  }
+
+  async resolveRedirectBySlug(slug: string): Promise<string | null> {
+    const normalized = slug.trim().replace(/^\/+|\/+$/g, '');
+    if (!normalized) return null;
+
+    const routeResult = await this.database.query<{ target_slug: string }>(
+      `SELECT item.slug AS target_slug
+       FROM stack_atlas.content_route_redirects AS redirect
+       JOIN stack_atlas.content_items AS item
+         ON item.id = redirect.content_item_id
+        AND item.status = 'PUBLISHED'
+        AND item.archived_at IS NULL
+       WHERE redirect.source_slug = $1
+       LIMIT 1`,
+      [normalized],
+    );
+    if (routeResult.rows[0]?.target_slug) {
+      return routeResult.rows[0].target_slug;
+    }
+
+    const legacySource = slug.startsWith('/') ? slug : `/${normalized}`;
+    const legacyResult = await this.database.query<{ destination: string }>(
+      `SELECT r->>'destination' AS destination
+       FROM stack_atlas.content_catalog_active_snapshot AS active
+       JOIN stack_atlas.content_catalog_snapshots AS snap
+         ON snap.id = active.snapshot_id
+       CROSS JOIN LATERAL jsonb_array_elements(snap.catalog->'redirects') AS r
+       WHERE active.slot = 1
+         AND r->>'source' = $1
+       LIMIT 1`,
+      [legacySource],
+    );
+    const dest = legacyResult.rows[0]?.destination;
+    return dest ? dest.replace(/^\/+|\/+$/g, '') : null;
   }
 
   async listArticleRoutePreflightRows(): Promise<
@@ -770,7 +847,7 @@ export class ContentCatalogRepository {
       if (item.status !== input.expectedStatus) {
         throw new ContentLifecycleConflictError();
       }
-      if (item.status !== 'IN_REVIEW') {
+      if (item.status !== 'IN_REVIEW' && item.status !== 'PUBLISHED') {
         throw new ContentLifecycleTransitionError();
       }
       const revision = await client.query<RevisionRow>(
@@ -801,7 +878,7 @@ export class ContentCatalogRepository {
       const updatedItem = await client.query<ContentRow>(
         `UPDATE stack_atlas.content_items
          SET published_revision_id = $2, status = 'PUBLISHED', updated_at = now()
-         WHERE id = $1 AND status = 'IN_REVIEW'
+         WHERE id = $1 AND status IN ('IN_REVIEW', 'PUBLISHED')
          RETURNING id, content_key, content_type, slug, status,
                    latest_revision_id, published_revision_id, created_by,
                    archived_at, archived_by, created_at, updated_at`,
@@ -813,6 +890,50 @@ export class ContentCatalogRepository {
     });
   }
 
+  async upsertGitCheckpoints(
+    checkpoints: ReadonlyArray<{
+      articleSlug: string;
+      title: string;
+      passingScore: number;
+      questions: unknown[];
+    }>,
+    actorAccountId: string,
+  ): Promise<number> {
+    if (checkpoints.length === 0) return 0;
+    return this.database.transaction(async (client) => {
+      await client.query(`SELECT set_config('app.rls_bypass', 'on', true)`);
+      let count = 0;
+      for (const cp of checkpoints) {
+        await client.query(
+          `INSERT INTO stack_atlas.checkpoints (
+             id, article_slug, title, passing_score, questions_json,
+             org_id, version, status, source, published_by, published_at, updated_at
+           )
+           VALUES ($1, $2, $3, $4, $5::jsonb, NULL, 1, 'PUBLISHED', 'git', $6, now(), now())
+           ON CONFLICT (org_id, article_slug, version) DO UPDATE
+             SET title = EXCLUDED.title,
+                 passing_score = EXCLUDED.passing_score,
+                 questions_json = EXCLUDED.questions_json,
+                 status = 'PUBLISHED',
+                 source = 'git',
+                 published_by = EXCLUDED.published_by,
+                 published_at = now(),
+                 updated_at = now()`,
+          [
+            randomUUID(),
+            cp.articleSlug,
+            cp.title,
+            cp.passingScore,
+            JSON.stringify(cp.questions),
+            actorAccountId,
+          ],
+        );
+        count += 1;
+      }
+      return count;
+    });
+  }
+
   async findPublishedByKey(
     contentKey: string,
   ): Promise<PublishedContentRecord | null> {
@@ -821,13 +942,15 @@ export class ContentCatalogRepository {
 
   async findPublishedBySlug(
     slug: string,
+    orgId?: string,
   ): Promise<PublishedContentRecord | null> {
-    return this.findPublishedByIdentity('slug', slug);
+    return this.findPublishedByIdentity('slug', slug, orgId);
   }
 
   async searchPublishedContent(
     query: string,
     limit: number,
+    orgId?: string,
   ): Promise<PublishedContentRecord[]> {
     const result = await this.database.query<
       (RevisionRow & {
@@ -857,37 +980,28 @@ export class ContentCatalogRepository {
          ORDER BY published_at DESC
          LIMIT 1
        ) AS publication ON true
-       CROSS JOIN LATERAL (
-         SELECT concat_ws(
-           ' ',
-           item.slug,
-           revision.document->>'title',
-           revision.document->>'description',
-           jsonb_path_query_array(revision.document, '$.blocks[*].props.**.text')::text,
-           jsonb_path_query_array(revision.document, '$.blocks[*].props.**.code')::text,
-           jsonb_path_query_array(revision.document, '$.blocks[*].props.**.language')::text,
-           jsonb_path_query_array(revision.document, '$.blocks[*].props.**.title')::text,
-           jsonb_path_query_array(revision.document, '$.blocks[*].props.**.description')::text,
-           jsonb_path_query_array(revision.document, '$.blocks[*].props.**.caption')::text,
-           jsonb_path_query_array(revision.document, '$.blocks[*].props.**.alt')::text,
-           jsonb_path_query_array(revision.document, '$.blocks[*].props.**.headers')::text,
-           jsonb_path_query_array(revision.document, '$.blocks[*].props.**.rows')::text
-         ) AS searchable_text
-       ) AS search
        WHERE item.status = 'PUBLISHED'
          AND item.content_type = 'article'
+         AND (
+           item.visibility = 'GLOBAL'
+           OR ($3::uuid IS NOT NULL AND item.org_id = $3::uuid AND item.visibility IN ('ORG', 'WORKSPACE'))
+         )
          AND item.archived_at IS NULL
-         AND position(lower($1) in lower(search.searchable_text)) > 0
+         AND (
+           revision.search_vector @@ plainto_tsquery('simple', $1)
+           OR position(lower($1) in lower(item.slug)) > 0
+         )
        ORDER BY
          CASE
            WHEN lower(revision.document->>'title') = lower($1) THEN 0
            WHEN position(lower($1) in lower(revision.document->>'title')) > 0 THEN 1
            ELSE 2
          END,
+         ts_rank_cd(revision.search_vector, plainto_tsquery('simple', $1)) DESC,
          publication.published_at DESC,
          item.content_key ASC
        LIMIT $2`,
-      [query, limit],
+      [query, limit, orgId ?? null],
     );
 
     return result.rows.map((row) => ({
@@ -910,6 +1024,7 @@ export class ContentCatalogRepository {
   private async findPublishedByIdentity(
     identityColumn: 'content_key' | 'slug',
     identity: string,
+    orgId?: string,
   ): Promise<PublishedContentRecord | null> {
     const result = await this.database.query<
       (RevisionRow & {
@@ -941,8 +1056,12 @@ export class ContentCatalogRepository {
        ) AS publication ON true
        WHERE item.${identityColumn} = $1
          AND item.status = 'PUBLISHED'
+         AND (
+           item.visibility = 'GLOBAL'
+           OR ($2::uuid IS NOT NULL AND item.org_id = $2::uuid AND item.visibility IN ('ORG', 'WORKSPACE'))
+         )
          AND item.archived_at IS NULL`,
-      [identity],
+      [identity, orgId ?? null],
     );
     const row = result.rows[0];
     if (!row) return null;
@@ -1176,6 +1295,10 @@ function mapLifecycle(item: ContentRow): ContentLifecycleRecord {
     contentType: item.content_type,
     slug: item.slug,
     status: item.status,
+    ...(item.title !== undefined ? { title: item.title } : {}),
+    ...(item.latest_revision_number !== undefined
+      ? { latestRevisionNumber: item.latest_revision_number }
+      : {}),
     latestRevisionId: item.latest_revision_id,
     publishedRevisionId: item.published_revision_id,
     createdBy: item.created_by,

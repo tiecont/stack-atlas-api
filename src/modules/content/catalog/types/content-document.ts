@@ -1,3 +1,22 @@
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import type { DefaultTreeAdapterTypes } from 'parse5' with {
+  'resolution-mode': 'import',
+};
+
+type Parse5Module = {
+  parseFragment(html: string): DefaultTreeAdapterTypes.DocumentFragment;
+};
+
+let cachedParse5: Parse5Module | null = null;
+function getParse5(): Parse5Module {
+  if (!cachedParse5) {
+    const req = createRequire(resolve(process.cwd(), 'package.json'));
+    cachedParse5 = req('parse5') as Parse5Module;
+  }
+  return cachedParse5;
+}
+
 export type InlineContentNodeV1 =
   | { type: 'text'; text: string }
   | { type: 'bold'; children: InlineContentNodeV1[] }
@@ -33,6 +52,10 @@ export type ContentBlockV1 =
   | ContentBlockEnvelopeV1<
       'related_content',
       { items: { title: string; href: string; description?: string }[] }
+    >
+  | ContentBlockEnvelopeV1<
+      'diagram',
+      { format: 'svg'; svg: string; alt: string; caption?: string }
     >;
 
 type ContentBlockEnvelopeV1<TType extends string, TProps> = {
@@ -66,6 +89,7 @@ export const CONTENT_DOCUMENT_LIMITS_V1 = Object.freeze({
   maxBlockIdLength: 128,
   maxRichTextDepth: 16,
   maxCodeBytes: 100_000,
+  maxDiagramBytes: 262_144,
   maxTableColumns: 20,
   maxTableRows: 100,
   maxRelatedItems: 20,
@@ -334,6 +358,32 @@ function validateBlock(value: unknown, path: string): ContentBlockV1 {
         },
       };
     }
+    case 'diagram': {
+      exactKeys(props, ['format', 'svg', 'alt', 'caption'], `${path}.props`, [
+        'caption',
+      ]);
+      if (props['format'] !== 'svg') {
+        throw new ContentDocumentValidationError(
+          `${path}.props.format must be svg.`,
+        );
+      }
+      const svg = validateSafeSvgDiagram(props['svg'], `${path}.props.svg`);
+      const alt = boundedText(props['alt'], `${path}.props.alt`, 300);
+      const caption = props['caption'];
+      return {
+        id,
+        type: 'diagram',
+        version: 1,
+        props: {
+          format: 'svg',
+          svg,
+          alt,
+          ...(caption === undefined
+            ? {}
+            : { caption: boundedText(caption, `${path}.props.caption`, 300) }),
+        },
+      };
+    }
     default:
       throw new ContentDocumentValidationError(
         `${path}.type is not supported.`,
@@ -436,6 +486,130 @@ function validateInlineNodes(
       `${itemPath}.type is not supported.`,
     );
   });
+}
+
+const ALLOWED_SVG_TAGS = new Set([
+  'svg',
+  'g',
+  'rect',
+  'circle',
+  'ellipse',
+  'line',
+  'polyline',
+  'polygon',
+  'path',
+  'text',
+  'tspan',
+  'defs',
+  'marker',
+  'lineargradient',
+  'radialgradient',
+  'stop',
+  'clippath',
+  'pattern',
+  'title',
+  'desc',
+]);
+
+const UNSAFE_SVG_STYLE_PATTERN =
+  /(?:url\s*\(|expression\s*\(|javascript\s*:|@import)/i;
+
+function validateSafeSvgDiagram(value: unknown, path: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new ContentDocumentValidationError(
+      `${path} must be a non-empty SVG string.`,
+    );
+  }
+  const byteLength = Buffer.byteLength(value, 'utf8');
+  if (
+    byteLength < 1 ||
+    byteLength > CONTENT_DOCUMENT_LIMITS_V1.maxDiagramBytes
+  ) {
+    throw new ContentDocumentValidationError(
+      `${path} must be 1 to ${CONTENT_DOCUMENT_LIMITS_V1.maxDiagramBytes} UTF-8 bytes.`,
+    );
+  }
+
+  const fragment = getParse5().parseFragment(value);
+  const rootElements: DefaultTreeAdapterTypes.Element[] = [];
+  for (const child of fragment.childNodes) {
+    if ('tagName' in child) {
+      rootElements.push(child);
+    } else if (child.nodeName === '#text') {
+      const textNode = child as DefaultTreeAdapterTypes.TextNode;
+      if (textNode.value.trim().length > 0) {
+        throw new ContentDocumentValidationError(
+          `${path} must contain only a single root <svg> element.`,
+        );
+      }
+    }
+  }
+
+  if (
+    rootElements.length !== 1 ||
+    rootElements[0]!.tagName.toLowerCase() !== 'svg'
+  ) {
+    throw new ContentDocumentValidationError(
+      `${path} must contain a single root <svg> element.`,
+    );
+  }
+
+  validateSvgNode(rootElements[0]!, path, 0);
+  return value;
+}
+
+const MAX_SVG_DEPTH = 32;
+const EXTERNAL_URL_REF_PATTERN = /url\s*\(\s*['"]?(?!#)/i;
+
+function validateSvgNode(
+  element: DefaultTreeAdapterTypes.Element,
+  path: string,
+  depth: number,
+): void {
+  if (depth > MAX_SVG_DEPTH) {
+    throw new ContentDocumentValidationError(
+      `${path} exceeds maximum SVG nesting depth (${MAX_SVG_DEPTH}).`,
+    );
+  }
+  const tag = element.tagName.toLowerCase();
+  if (!ALLOWED_SVG_TAGS.has(tag)) {
+    throw new ContentDocumentValidationError(
+      `${path} contains disallowed SVG element <${element.tagName}>.`,
+    );
+  }
+
+  for (const attr of element.attrs) {
+    const attrName = attr.name.toLowerCase();
+    if (attrName.startsWith('on')) {
+      throw new ContentDocumentValidationError(
+        `${path} contains disallowed event handler attribute ${attr.name}.`,
+      );
+    }
+    if (attrName === 'style' && UNSAFE_SVG_STYLE_PATTERN.test(attr.value)) {
+      throw new ContentDocumentValidationError(
+        `${path} contains unsafe CSS in style attribute.`,
+      );
+    }
+    if (EXTERNAL_URL_REF_PATTERN.test(attr.value)) {
+      throw new ContentDocumentValidationError(
+        `${path} contains disallowed external url() reference in ${attr.name}.`,
+      );
+    }
+    if (attrName === 'href' || attrName === 'xlink:href') {
+      const trimmedHref = attr.value.trim();
+      if (!trimmedHref.startsWith('#')) {
+        throw new ContentDocumentValidationError(
+          `${path} contains disallowed external ${attr.name} reference.`,
+        );
+      }
+    }
+  }
+
+  for (const child of element.childNodes) {
+    if ('tagName' in child) {
+      validateSvgNode(child, path, depth + 1);
+    }
+  }
 }
 
 function assertDocumentSize(value: Record<string, unknown>): void {

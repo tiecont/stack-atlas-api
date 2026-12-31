@@ -7,6 +7,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import type { Request } from 'express';
 import { getApplicationConfig } from '../../../../config/application-config';
+import { setRequestContextAccountId } from '../../../../common/http/request-context';
 import { AccountService } from '../../account/services/account.service';
 import type { Account } from '../../account/types/account.types';
 import { SessionService } from '../../session/services/session.service';
@@ -44,7 +45,11 @@ export class SessionAuthGuard implements CanActivate {
     if (!session) throw new UnauthorizedException();
     const account = await this.accounts.findById(session.accountId);
     if (!account) throw new UnauthorizedException();
+    if (account.status && account.status !== 'ACTIVE') {
+      throw new UnauthorizedException();
+    }
 
+    setRequestContextAccountId(account.id);
     request.account = account;
     request.principal = {
       accountId: account.id,

@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ApplicationConfig } from '../../../../config/application-config';
 import {
   EXECUTION_KAFKA_TOPICS,
+  validateExecutionDlqEvent,
   type ExecutionRequestedEventV1,
   type ExecutionResultEventV1,
 } from '../../contracts/execution-contract-v1';
@@ -39,7 +40,10 @@ const resultFixture = JSON.parse(
   ),
 ) as ExecutionResultEventV1;
 
-function createConfigService(brokers: string[]): ConfigService {
+function createConfigService(
+  brokers: string[],
+  overrides?: { outboxRelayEnabled?: boolean; outboxRelayOnly?: boolean },
+): ConfigService {
   const application: ApplicationConfig = {
     environment: 'test',
     port: 3000,
@@ -60,6 +64,8 @@ function createConfigService(brokers: string[]): ConfigService {
       consumerGroupId: 'stack-atlas-api-execution-results',
       outboxPollIntervalMs: 60_000,
       outboxBatchSize: 20,
+      outboxRelayEnabled: overrides?.outboxRelayEnabled ?? true,
+      outboxRelayOnly: overrides?.outboxRelayOnly ?? false,
     },
   };
   return {
@@ -156,7 +162,7 @@ describe('ExecutionKafkaService', () => {
 
     expect(consumer.subscribe).toHaveBeenCalledWith({
       topic: EXECUTION_KAFKA_TOPICS.result,
-      fromBeginning: false,
+      fromBeginning: true,
     });
     expect(outcome).toEqual({ claimed: 1, published: 1, failed: 0 });
     expect(producer.send).toHaveBeenCalledWith({
@@ -166,8 +172,9 @@ describe('ExecutionKafkaService', () => {
           key: requestedFixture.data.submission_id,
           value: JSON.stringify(requestedFixture),
           headers: {
-            'event-id': requestedFixture.event_id,
-            'correlation-id': requestedFixture.correlation_id,
+            event_id: requestedFixture.event_id,
+            correlation_id: requestedFixture.correlation_id,
+            causation_id: requestedFixture.causation_id,
             traceparent: requestedFixture.traceparent,
           },
         },
@@ -175,7 +182,7 @@ describe('ExecutionKafkaService', () => {
     });
   });
 
-  it('routes invalid or stale result messages to execution.dlq.v1 without crashing', async () => {
+  it('routes invalid or stale result messages to execution.dlq.v1 with canonical 14-field envelope without crashing', async () => {
     const repository = {
       processOutboxBatch: vi.fn(),
     } as unknown as SubmissionsRepository;
@@ -215,17 +222,88 @@ describe('ExecutionKafkaService', () => {
     await service.onModuleDestroy();
 
     expect(producer.send).toHaveBeenCalledTimes(2);
-    expect(producer.send).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({
-        topic: EXECUTION_KAFKA_TOPICS.dlq,
-      }),
+    const firstSend = (producer.send as ReturnType<typeof vi.fn>).mock
+      .calls[0]?.[0] as { topic: string; messages: Array<{ value: string }> };
+    expect(firstSend.topic).toBe(EXECUTION_KAFKA_TOPICS.dlq);
+    const parsedDlq = validateExecutionDlqEvent(
+      JSON.parse(firstSend.messages[0]!.value),
     );
-    expect(producer.send).toHaveBeenNthCalledWith(
-      2,
-      expect.objectContaining({
-        topic: EXECUTION_KAFKA_TOPICS.dlq,
-      }),
+    expect(parsedDlq.failure_class).toBe('invalid_json');
+    expect(parsedDlq.producer).toBe('stack-atlas-api');
+    expect(
+      Buffer.from(parsedDlq.original_value_base64, 'base64').toString('utf8'),
+    ).toBe('{not-json');
+  });
+
+  it('starts degraded without crashing when Kafka broker is unreachable on startup', async () => {
+    const repository = {
+      processOutboxBatch: vi.fn(),
+      reapStuckSubmissions: vi.fn().mockResolvedValue(0),
+    } as unknown as SubmissionsRepository;
+    const resultService = {
+      applyResultEvent: vi.fn(),
+    } as unknown as SubmissionResultService;
+    const { producer, factory } = createTransport();
+    (producer.connect as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error('ECONNREFUSED'),
     );
+
+    const service = new ExecutionKafkaService(
+      createConfigService(['127.0.0.1:19999']),
+      repository,
+      resultService,
+      factory,
+    );
+    await expect(service.onModuleInit()).resolves.toBeUndefined();
+    expect(service.getHealthStatus()).toBe('degraded');
+    await service.onModuleDestroy();
+  });
+
+  it('honors OUTBOX_RELAY_ENABLED=false and OUTBOX_RELAY_ONLY=true process split flags', async () => {
+    const repository = {
+      processOutboxBatch: vi
+        .fn()
+        .mockResolvedValue({ claimed: 0, published: 0, failed: 0 }),
+      reapStuckSubmissions: vi.fn().mockResolvedValue(0),
+    } as unknown as SubmissionsRepository;
+    const resultService = {
+      applyResultEvent: vi.fn(),
+    } as unknown as SubmissionResultService;
+
+    // 1. OUTBOX_RELAY_ENABLED=false -> consumer subscribes, relayOutboxBatch is a no-op
+    const apiTransport = createTransport();
+    const apiService = new ExecutionKafkaService(
+      createConfigService(['127.0.0.1:9092'], {
+        outboxRelayEnabled: false,
+        outboxRelayOnly: false,
+      }),
+      repository,
+      resultService,
+      apiTransport.factory,
+    );
+    await apiService.onModuleInit();
+    expect(apiTransport.consumer.subscribe).toHaveBeenCalledTimes(1);
+    const noRelay = await apiService.relayOutboxBatch();
+    expect(noRelay).toEqual({ claimed: 0, published: 0, failed: 0 });
+    expect(repository.processOutboxBatch).not.toHaveBeenCalled();
+    await apiService.onModuleDestroy();
+
+    // 2. OUTBOX_RELAY_ONLY=true -> consumer is NOT started, relay runs
+    const relayTransport = createTransport();
+    const relayService = new ExecutionKafkaService(
+      createConfigService(['127.0.0.1:9092'], {
+        outboxRelayEnabled: true,
+        outboxRelayOnly: true,
+      }),
+      repository,
+      resultService,
+      relayTransport.factory,
+    );
+    await relayService.onModuleInit();
+    expect(relayTransport.consumer.connect).not.toHaveBeenCalled();
+    expect(relayTransport.consumer.subscribe).not.toHaveBeenCalled();
+    await relayService.relayOutboxBatch();
+    expect(repository.processOutboxBatch).toHaveBeenCalledTimes(1);
+    await relayService.onModuleDestroy();
   });
 });
