@@ -1,5 +1,8 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { StructuredProblemException } from '../../../common/errors/problem-details';
 import {
   KNOWN_LAB_DEFINITIONS,
@@ -9,7 +12,112 @@ import { computeNextFsrsReview, computeRetrievability } from '../helpers/fsrs';
 import type { LearningRepository } from '../repositories/learning.repository';
 import { deriveDomainFromTopicKey, LearningService } from './learning.service';
 
+const OUTBOX_CHECKPOINT_YAML = `schema_version: 1
+article_slug: articles/distributed-systems/transactional-outbox
+title: "Transactional Outbox Checkpoint"
+passing_score: 70
+questions:
+  - id: q1
+    section_anchor: outbox-mechanics
+    prompt: "How does the Transactional Outbox pattern eliminate Dual-Write anomalies?"
+    prompt_vi: "Mẫu Transactional Outbox giải quyết dị thường Dual-Write bằng cách nào?"
+    options: ["XA 2PC", "Single ACID tx + relay + idempotent consumer", "Kafka first", "Open tx during publish"]
+    options_vi: ["XA 2PC", "1 local ACID tx + relay + idempotent consumer", "Kafka trước", "Giữ mở tx khi gửi"]
+    correct_index: 1
+    explanation: "Write business rows and outbox rows atomically in one local transaction."
+  - id: q2
+    section_anchor: failure-modes
+    prompt: "How should outbox table bloat and poison rows be mitigated?"
+    prompt_vi: "Khắc phục table bloat và dòng lỗi vĩnh viễn trong outbox bằng cách nào?"
+    options: ["acks=0", "Drop SKIP LOCKED", "Partition by created_at + partial index + backoff/DLQ", "50 uncoordinated pollers"]
+    options_vi: ["acks=0", "Bỏ SKIP LOCKED", "Phân vùng theo created_at + partial index + backoff/DLQ", "50 poller không đồng bộ"]
+    correct_index: 2
+    explanation: "Partitioning avoids massive deletes and backoff + DLQ prevents HoL blocking."
+  - id: q3
+    section_anchor: relay-comparison
+    prompt: "When should you prefer Polling Relay versus CDC WAL tailing?"
+    prompt_vi: "Khi nào nên chọn Polling Relay so với CDC đọc WAL?"
+    options: ["Always CDC", "Parallel relays without lease", "Count all rows", "Polling + SKIP LOCKED for <5k/s, CDC for >5k/s"]
+    options_vi: ["Luôn dùng CDC", "Relay song song không lease", "Đếm mọi dòng", "Polling + SKIP LOCKED dưới 5k/s, CDC trên 5k/s"]
+    correct_index: 3
+    explanation: "Start simple with SKIP LOCKED + leases and switch to CDC at high throughput."
+`;
+
+const TIMEOUT_CHECKPOINT_YAML = `schema_version: 1
+article_slug: articles/golang/timeout
+title: "Timeout Checkpoint"
+passing_score: 70
+questions:
+  - id: q1
+    section_anchor: s4
+    prompt: "How should layered timeouts be allocated across HTTP, downstream service, and PostgreSQL?"
+    prompt_vi: "Trong backend có ngân sách 2 giây gọi downstream và PostgreSQL, layered timeout nên phân bổ ra sao?"
+    options: ["3s everywhere", "Tighter inner budgets under parent deadline", "Ingress timeout only", "Independent 2s timeouts"]
+    options_vi: ["3 giây mọi nơi", "Cấp ngân sách tầng con nhỏ hơn hạn tầng cha", "Chỉ đặt ở ingress", "Đặt 2 giây độc lập"]
+    correct_index: 1
+    explanation: "Child timeouts must be strictly smaller than parent deadlines."
+  - id: q2
+    section_anchor: s5
+    prompt: "How do you avoid timer allocation churn in a 50k msg/s select loop?"
+    prompt_vi: "Tránh cấp phát timer trong vòng lặp select 50k msg/s bằng cách nào?"
+    options: ["Spawn goroutine", "Use sync.Mutex", "Raise GOMAXPROCS", "Reuse a single time.NewTimer with Stop/Reset"]
+    options_vi: ["Tạo goroutine", "Dùng sync.Mutex", "Tăng GOMAXPROCS", "Tái sử dụng một time.NewTimer với Stop/Reset"]
+    correct_index: 3
+    explanation: "Reusing one time.NewTimer removes per-iteration allocation pressure."
+  - id: q3
+    section_anchor: s2
+    prompt: "Why is http.DefaultClient hazardous in production services?"
+    prompt_vi: "Vì sao http.DefaultClient nguy hiểm trên production?"
+    options: ["Retries POST 10x", "Disables keep-alive", "Zero Timeout waits indefinitely", "Ignores request context"]
+    options_vi: ["Retry POST 10 lần", "Tắt keep-alive", "Timeout bằng 0 chờ vô hạn", "Bỏ qua request context"]
+    correct_index: 2
+    explanation: "Always configure explicit http.Client timeouts and propagate context deadlines."
+`;
+
 describe('LearningService', () => {
+  let fixtureRoot: string;
+  let previousContentGitRoot: string | undefined;
+
+  beforeAll(() => {
+    previousContentGitRoot = process.env['CONTENT_GIT_ROOT'];
+    fixtureRoot = mkdtempSync(path.join(tmpdir(), 'stack-atlas-checkpoints-'));
+    const outboxDir = path.join(
+      fixtureRoot,
+      'content',
+      'articles',
+      'distributed-systems',
+      'transactional-outbox',
+    );
+    const timeoutDir = path.join(
+      fixtureRoot,
+      'content',
+      'articles',
+      'golang',
+      'timeout',
+    );
+    mkdirSync(outboxDir, { recursive: true });
+    mkdirSync(timeoutDir, { recursive: true });
+    writeFileSync(
+      path.join(outboxDir, 'checkpoint.yaml'),
+      OUTBOX_CHECKPOINT_YAML,
+      'utf8',
+    );
+    writeFileSync(
+      path.join(timeoutDir, 'checkpoint.yaml'),
+      TIMEOUT_CHECKPOINT_YAML,
+      'utf8',
+    );
+    process.env['CONTENT_GIT_ROOT'] = fixtureRoot;
+  });
+
+  afterAll(() => {
+    if (previousContentGitRoot === undefined) {
+      delete process.env['CONTENT_GIT_ROOT'];
+    } else {
+      process.env['CONTENT_GIT_ROOT'] = previousContentGitRoot;
+    }
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  });
   it('blocks client self-assertion of ALL server-only tiers (including APPLIED) and allows only READ', async () => {
     const repo = {
       recordEvidenceAndUpdateCompetency: vi.fn().mockResolvedValue({
