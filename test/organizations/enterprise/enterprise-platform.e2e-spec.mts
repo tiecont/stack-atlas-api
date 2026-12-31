@@ -1,4 +1,7 @@
 import { createHmac, randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { Pool } from 'pg';
@@ -87,6 +90,7 @@ async function createAccountAndLogin(
 describe('Enterprise platform end-to-end security & feature contracts', () => {
   let app: INestApplication;
   let pool: Pool;
+  let contentFixtureRoot: string;
   const originalEnv = new Map<string, string | undefined>();
   const setEnv = (key: string, value: string) => {
     originalEnv.set(key, process.env[key]);
@@ -94,6 +98,52 @@ describe('Enterprise platform end-to-end security & feature contracts', () => {
   };
 
   beforeAll(async () => {
+    contentFixtureRoot = mkdtempSync(
+      path.join(tmpdir(), 'stack-atlas-e2e-checkpoints-'),
+    );
+    const timeoutDir = path.join(
+      contentFixtureRoot,
+      'content',
+      'articles',
+      'golang',
+      'timeout',
+    );
+    mkdirSync(timeoutDir, { recursive: true });
+    writeFileSync(
+      path.join(timeoutDir, 'checkpoint.yaml'),
+      `schema_version: 1
+article_slug: articles/golang/timeout
+title: "Timeout Checkpoint"
+passing_score: 70
+questions:
+  - id: q1
+    section_anchor: s4
+    prompt: "How should layered timeouts be allocated across HTTP, downstream service, and PostgreSQL?"
+    prompt_vi: "Trong backend có ngân sách 2 giây gọi downstream và PostgreSQL, layered timeout nên phân bổ ra sao?"
+    options: ["3s everywhere", "Tighter inner budgets under parent deadline", "Ingress timeout only", "Independent 2s timeouts"]
+    options_vi: ["3 giây mọi nơi", "Cấp ngân sách tầng con nhỏ hơn hạn tầng cha", "Chỉ đặt ở ingress", "Đặt 2 giây độc lập"]
+    correct_index: 1
+    explanation: "Child timeouts must be strictly smaller than parent deadlines."
+  - id: q2
+    section_anchor: s5
+    prompt: "How do you avoid timer allocation churn in a 50k msg/s select loop?"
+    prompt_vi: "Tránh cấp phát timer trong vòng lặp select 50k msg/s bằng cách nào?"
+    options: ["Spawn goroutine", "Use sync.Mutex", "Raise GOMAXPROCS", "Reuse a single time.NewTimer with Stop/Reset"]
+    options_vi: ["Tạo goroutine", "Dùng sync.Mutex", "Tăng GOMAXPROCS", "Tái sử dụng một time.NewTimer với Stop/Reset"]
+    correct_index: 3
+    explanation: "Reusing one time.NewTimer removes per-iteration allocation pressure."
+  - id: q3
+    section_anchor: s2
+    prompt: "Why is http.DefaultClient hazardous in production services?"
+    prompt_vi: "Vì sao http.DefaultClient nguy hiểm trên production?"
+    options: ["Retries POST 10x", "Disables keep-alive", "Zero Timeout waits indefinitely", "Ignores request context"]
+    options_vi: ["Retry POST 10 lần", "Tắt keep-alive", "Timeout bằng 0 chờ vô hạn", "Bỏ qua request context"]
+    correct_index: 2
+    explanation: "Always configure explicit http.Client timeouts and propagate context deadlines."
+`,
+      'utf8',
+    );
+    setEnv('CONTENT_GIT_ROOT', contentFixtureRoot);
     setEnv('NODE_ENV', 'test');
     setEnv('DATABASE_URL', databaseUrl);
     setEnv('CORS_ORIGINS', allowedOrigin);
@@ -124,6 +174,9 @@ describe('Enterprise platform end-to-end security & feature contracts', () => {
     for (const [key, value] of originalEnv) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
+    }
+    if (contentFixtureRoot) {
+      rmSync(contentFixtureRoot, { recursive: true, force: true });
     }
   });
 
@@ -217,18 +270,9 @@ describe('Enterprise platform end-to-end security & feature contracts', () => {
     const domainA = `acme-${suffix}.example`;
     const domainB = `beta-${suffix}.example`;
 
-    const ownerA = await createAccountAndLogin(
-      app,
-      `owner@${domainA}`,
-    );
-    const adminUser = await createAccountAndLogin(
-      app,
-      `admin@${domainA}`,
-    );
-    const ownerB = await createAccountAndLogin(
-      app,
-      `owner@${domainB}`,
-    );
+    const ownerA = await createAccountAndLogin(app, `owner@${domainA}`);
+    const adminUser = await createAccountAndLogin(app, `admin@${domainA}`);
+    const ownerB = await createAccountAndLogin(app, `owner@${domainB}`);
 
     // 1. Create Org A and Org B
     const orgARes = await request(app.getHttpServer())
@@ -364,7 +408,9 @@ describe('Enterprise platform end-to-end security & feature contracts', () => {
     const redirectRes = await request(app.getHttpServer())
       .get(`/api/v1/auth/sso/${orgAId}/authorize?mode=redirect`)
       .expect(302);
-    expect(redirectRes.headers['location']).toContain('code_challenge_method=S256');
+    expect(redirectRes.headers['location']).toContain(
+      'code_challenge_method=S256',
+    );
 
     const authz = await request(app.getHttpServer())
       .get(`/api/v1/auth/sso/${orgAId}/authorize`)
@@ -394,7 +440,9 @@ describe('Enterprise platform end-to-end security & feature contracts', () => {
       .send({ state: authz.body.state, idToken: validIdToken })
       .expect(200);
     expect(ssoLogin.body.account.email).toBe(ownerA.email);
-    expect(extractSessionCookie(ssoLogin.headers)).toContain('stack_atlas_session=');
+    expect(extractSessionCookie(ssoLogin.headers)).toContain(
+      'stack_atlas_session=',
+    );
 
     // State replay rejected (401)
     await request(app.getHttpServer())
@@ -589,11 +637,15 @@ describe('Enterprise platform end-to-end security & feature contracts', () => {
 
     // Fetch & pass checkpoint using slashed query/body routes (real authored bilingual checkpoint.yaml)
     const checkpoint = await request(app.getHttpServer())
-      .get('/api/v1/learning/checkpoints?slug=articles/golang/timeout&locale=vi')
+      .get(
+        '/api/v1/learning/checkpoints?slug=articles/golang/timeout&locale=vi',
+      )
       .set('Cookie', ownerA.cookie)
       .expect(200);
     expect(checkpoint.body.questions.length).toBe(3);
-    expect(checkpoint.body.questions[0].prompt).toMatch(/PostgreSQL|ngân sách/i);
+    expect(checkpoint.body.questions[0].prompt).toMatch(
+      /PostgreSQL|ngân sách/i,
+    );
 
     const attempt = await request(app.getHttpServer())
       .post('/api/v1/learning/checkpoints/attempt')
@@ -623,7 +675,11 @@ describe('Enterprise platform end-to-end security & feature contracts', () => {
 
     // Seed remaining verified rubric evidence (4 more golang checkpoints, 4 go-* exercises, 3 VERIFIED_LATER reviews)
     const rubricEvidenceRows: Array<[string, string, string]> = [
-      ['articles/golang/concurrency-patterns', 'CHECKPOINT_PASSED', 'checkpoint'],
+      [
+        'articles/golang/concurrency-patterns',
+        'CHECKPOINT_PASSED',
+        'checkpoint',
+      ],
       ['articles/golang/memory-model', 'CHECKPOINT_PASSED', 'checkpoint'],
       ['articles/golang/scheduler', 'CHECKPOINT_PASSED', 'checkpoint'],
       ['articles/golang/gc-internals', 'CHECKPOINT_PASSED', 'checkpoint'],
@@ -698,7 +754,9 @@ describe('Enterprise platform end-to-end security & feature contracts', () => {
       })
       .expect(201);
     expect(pathClaimed.body.credentialType).toBe('PATH_MASTERY');
-    expect(pathClaimed.body.subjectTitle).toBe('Go Backend Systems Engineer Path');
+    expect(pathClaimed.body.subjectTitle).toBe(
+      'Go Backend Systems Engineer Path',
+    );
 
     // Claim, fetch JWKS, verify publicly, and revoke Open Badges 3.0 Ed25519 certificate
     // Forged caller subjectTitle is ignored in favor of server-authoritative title
@@ -1031,7 +1089,8 @@ describe('Enterprise platform end-to-end security & feature contracts', () => {
       .set('Origin', allowedOrigin)
       .set('Cookie', ownerA.cookie)
       .send({
-        proofLine: 'ATLAS_LAB_VERIFIED:go-pprof-goroutine-leak:07768726af285af1',
+        proofLine:
+          'ATLAS_LAB_VERIFIED:go-pprof-goroutine-leak:07768726af285af1',
       })
       .expect(200);
     expect(offlineLabVerify.body.verified).toBe(true);
